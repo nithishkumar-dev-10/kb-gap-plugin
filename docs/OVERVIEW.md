@@ -18,7 +18,7 @@ A Claude plugin for Phase 2 (search and score):
 ## Key info
 - **Domain:** US tax. First scope: 1099 forms (proposed, to be confirmed)
 - **Database:** Postgres with pgvector, no separate vector database. Currently a mock 4-table schema
-- **Storage:** `KnowledgeStore` adapter (`STORAGE_ADAPTER=postgres_pgvector`), so the schema can be swapped
+- **Storage:** `KnowledgeStore` adapter (`STORAGE_ADAPTER=postgres_pgvector`), with table and column names read from `schema.yaml`
 - **Embeddings:** now local Ollama `nomic-embed-text` (768), since OpenAI returned `429` (no credits). Target: OpenAI `text-embedding-3-small` (1536)
 - **Models:** Claude on @dhaya's account; OpenCode with a free model while developing
 - **Scores:** 0.85+ auto-add, 0.60 to 0.85 review, below 0.60 reject
@@ -29,12 +29,22 @@ A Claude plugin for Phase 2 (search and score):
 - **Phase 0** (skeleton, Docker pgvector): done
 - **Phase 1** (schema, config, embeddings, reset and seed): done
 - **Phase 2** (decision rules in `server/rules.py`): done, ready for pytest
-- **Phase 3** (MCP server on the adapter, fake-store tests): next
+- **Phase 3** (MCP server, `schema.yaml` adapter, check command, tests): next
+
+## Works on both machines
+Same code everywhere. Only `.env` and `schema.yaml` differ, kept in `~/.kb-gap-plugin/` (or `KB_CONFIG_DIR`).
+
+- **One-table pgvector layout:** edit `schema.yaml`, run the check command, test
+- **Several tables, or documents and chunks:** extra adapter code
+- **Other databases:** a new adapter
+- Pending entries and logs stay in the plugin's own tables
+
+It is not "any schema", and it has only been planned for the mock layout so far.
 
 ## Handover
-**Office database:** add one adapter file in `server/adapters/`, register its name, and set `STORAGE_ADAPTER`. Test on a dev copy and never run the mock reset there.
+**Office database:** fill in `.env` and `schema.yaml`, run the check, test on their dev database. Never run the mock reset there.
 
-**Back to OpenAI:** export entries to keep, set `EMBEDDING_PROVIDER=openai` and `EMBEDDING_DIM=1536`, reset and seed the mock database, re-embed, re-tune thresholds and re-test.
+**Back to OpenAI:** export entries to keep, set `EMBEDDING_PROVIDER=openai` and `EMBEDDING_DIM=1536`, reset and seed the mock database only, re-embed, re-tune thresholds and re-test.
 
 Full steps: sections 14 and 15 of `BUILD_PLAN.md`.
 
@@ -44,7 +54,7 @@ Full steps: sections 14 and 15 of `BUILD_PLAN.md`.
 - **@Abhi:** to share the vector DB sample
 
 ## Still open
-- Table schema and chunking
+- Table schema and chunking: one table, several, or documents and chunks?
 - Where real unanswered questions come from
 - Lower-cost approach (cheap classifier with daily batch learning)
 - How sources are vetted beyond irs.gov

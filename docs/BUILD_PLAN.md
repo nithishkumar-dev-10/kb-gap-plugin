@@ -17,7 +17,7 @@ A Claude plugin that takes questions the tax chatbot could not answer, researche
 | 0 | Skeleton and Docker pgvector | Done |
 | 1 | Schema, config, embeddings wrapper, reset and seed scripts. Verified with Ollama nomic-embed-text at 768 dims (OpenAI returned 429, no credits) | Done |
 | 2 | Deterministic decision rules in server/rules.py | Done, ready for pytest |
-| 3 | MCP server over stdio on the KnowledgeStore adapter, with fake-store tests | Next |
+| 3 | MCP server over stdio, KnowledgeStore adapter driven by schema.yaml, check command, fake-store tests | Next |
 
 ## 2. Decisions and assumptions
 
@@ -70,7 +70,8 @@ kb-gap-learner/
   server/                        Python MCP server
   server/rules.py                pure decision rules
   server/store.py                KnowledgeStore Protocol
-  server/adapters/               one file per database schema
+  server/adapters/               one file per kind of layout
+  schema.example.yaml            example table mapping (committed)
   db/schema.sql                  tables
   data/sample_gaps.json          demo questions
   data/seed_kb.json              a few IRS entries
@@ -102,7 +103,44 @@ The skills are written once. A sync script copies them into `.opencode/skills/` 
 
 The adapter does not call models or apply rules. Embeddings are created outside it and passed in.
 
-### 5.2 Mock schema (postgres_pgvector adapter)
+### 5.2 schema.yaml: the layer in between
+
+The postgres_pgvector adapter reads table and column names from `schema.yaml` and builds the SQL from them. The MCP tools never change.
+
+| Field | Meaning | Mock value |
+|---|---|---|
+| knowledge_tables | A list. One item for now | one item |
+| name | Table name | kb_entries |
+| columns: id, text, vector, source | Column names | id, content, embedding, source_urls |
+| fixed_values | Set on every insert and used as the search filter | status: live |
+
+Only the knowledge table is mapped. Pending and rejected entries, gap questions, fetched pages and logs live in plugin-owned tables, so unapproved text never reaches the chatbot. On the office database this needs permission to create those tables.
+
+| Layout | What it takes |
+|---|---|
+| One table, different names | Edit schema.yaml only |
+| Several similar tables | Extend the adapter: list each table with a topic rule |
+| Documents and chunks | Extra adapter code for the join, inserts and chunking |
+| Triggers, generated values, API writes | Custom adapter code |
+| Not Postgres with pgvector | A new adapter |
+
+This is not "any schema". Verify each new layout on a dev database.
+
+### 5.3 Same code on every machine
+
+`.env` and `schema.yaml` are read from the folder in `KB_CONFIG_DIR` (default `~/.kb-gap-plugin/`), outside the plugin. Commit only the example files.
+
+| Setting | Your Mac | Office device |
+|---|---|---|
+| Code and plugin | Same | Same |
+| schema.yaml | Mock tables | Office tables |
+| Database in .env | Local Docker | Office dev database |
+| Embeddings in .env | Ollama, 768 | OpenAI, 1536 |
+
+A read-only check command tests the connection, tables, columns and vector size before anything runs.
+
+
+### 5.4 Mock schema
 
 | Table | Columns | Purpose |
 |---|---|---|
@@ -219,21 +257,31 @@ First inspect the existing code and reuse server/rules.py, the settings
 and the embeddings wrapper.
 1. Write server/store.py: a KnowledgeStore Protocol (section 5.1), plain
    record types, and a factory that reads STORAGE_ADAPTER.
-2. Write server/adapters/postgres_pgvector.py for the current mock schema.
-   All SQL for the server goes here. Do not change the schema.
-3. Write the MCP server (stdio, official Python MCP SDK, run with uv)
+2. Write server/adapters/postgres_pgvector.py (section 5.2). Do not
+   hardcode the knowledge table: read knowledge_tables from schema.yaml
+   (a list, support exactly one item now and reject more with a clear
+   error). Safely quote names and pass values as parameters.
+3. Keep pending and rejected entries in a plugin-owned table. Add it
+   without changing the other mock tables.
+4. Load .env and schema.yaml from KB_CONFIG_DIR, default
+   ~/.kb-gap-plugin/. No machine-specific paths. Add
+   schema.example.yaml and update .env.example, including
+   STORAGE_ADAPTER=postgres_pgvector.
+5. Add a read-only check command: connection, table, columns and vector
+   size against EMBEDDING_DIM, with clear errors.
+6. Write the MCP server (stdio, official Python MCP SDK, run with uv)
    exposing the tools in section 7. It uses only the Protocol.
    submit_entry must use rules.py.
-4. fetch_irs_page allows only https irs.gov and subdomains, checks the
+7. fetch_irs_page allows only https irs.gov and subdomains, checks the
    final URL after redirects, and saves the text through the store.
-5. Write an in-memory fake store and tests for the tools. They must run
-   without Docker, Ollama or internet.
-Add STORAGE_ADAPTER=postgres_pgvector to .env.example. Register the
-server in opencode.json and .mcp.json (plugin root variable for paths),
-checking current docs for both formats.
+8. Write an in-memory fake store and tool tests that need no Docker,
+   Ollama or internet. Add one database test using a knowledge table with
+   different names, changing only the YAML.
+Register the server in opencode.json and .mcp.json (plugin root variable
+for paths), checking current docs for both formats.
 ```
 
-**Done when:** fake-store tests pass, OpenCode lists the tools against Postgres, a non-IRS URL is refused, and no SQL or table name appears outside the adapter (database setup scripts excepted).
+**Done when:** tests pass, the check command passes on the mock setup, a renamed table works by editing only schema.yaml, OpenCode lists the tools, and a non-IRS URL is refused.
 
 ### Phase 4: Skills and agents
 
@@ -311,14 +359,16 @@ script that builds a zip of the plugin without .env, caches or .git.
 
 ## 14. Handover: moving to the office database
 
-1. Get the office schema, chunking method, distance metric, embedding model, and whether you may add tables.
-2. Add one file, `server/adapters/<office_name>.py`, implementing every KnowledgeStore operation.
-3. Register its name in the factory (one line) and set `STORAGE_ADAPTER` and the connection setting in `.env`.
-4. Map what the office schema lacks. Pending entries, fetched pages, gaps and logs can live in separate side tables. Pending or rejected text must never be visible to the chatbot.
-5. Return cosine similarity from search_similar, whatever metric the database uses, so the thresholds keep their meaning.
-6. Test on a dev copy first. Do not run the mock reset or seed scripts against the office database.
+1. Ask: is knowledge in one table, several similar tables, or documents and chunks? Get the structure (no real data), dummy rows, chunking method, distance metric and a dev database.
+2. Put `.env` and `schema.yaml` in the config folder on the office device.
+3. Fill in their table and column names and any fixed values. Confirm which values the chatbot needs to find a row.
+4. Run the check command. It writes nothing.
+5. Run the tests and demo questions on their dev database.
+6. If the layout is not one table, extend the adapter or add a new one (section 5.2), and test it.
 
-The server, rules, skills and agents should not need changes. If the office chunking or required fields don't fit the Protocol, change the Protocol deliberately and update the fake store too.
+Do not run the mock reset or seed scripts there. The adapter must return cosine similarity whatever metric their index uses.
+
+Possible next step, not in this build: a `/setup-schema` command where Claude reads the table structure and drafts `schema.yaml`, and a person reviews it before use.
 
 ## 15. Handover: switching to OpenAI 1536 dims
 

@@ -1,0 +1,13 @@
+# Copy to $KB_CONFIG_DIR/schema.yaml (default ~/.kb-gap-plugin/schema.yaml)
+# and edit for the database you are connecting to (sections 5.2, 14).
+# Only the knowledge table is mapped; plugin-owned tables stay separate.
+
+knowledge_tables:
+  - name: kb_entries
+    columns:
+      id: id
+      text: content
+      vector: embedding
+      source: source_urls
+    fixed_values:
+      status: live
