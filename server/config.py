@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env", override=False)
 
 VALID_PROVIDERS = ("openai", "ollama")
+DEFAULT_STORAGE_ADAPTER = "postgres_pgvector"
 
 
 @dataclass(frozen=True)
@@ -20,6 +21,7 @@ class Settings:
     openai_api_key: str
     tavily_api_key: str
     ollama_base_url: str
+    storage_adapter: str
 
 
 def load_settings() -> Settings:
@@ -41,6 +43,10 @@ def load_settings() -> Settings:
     if dim <= 0:
         raise ValueError(f"EMBEDDING_DIM must be a positive integer, got {dim}.")
 
+    storage_adapter = os.getenv("STORAGE_ADAPTER", DEFAULT_STORAGE_ADAPTER).strip().lower()
+    if not storage_adapter:
+        raise ValueError("STORAGE_ADAPTER must not be empty.")
+
     return Settings(
         database_url=database_url,
         embedding_provider=provider,
@@ -48,6 +54,7 @@ def load_settings() -> Settings:
         openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
         tavily_api_key=os.getenv("TAVILY_API_KEY", "").strip(),
         ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").strip().rstrip("/"),
+        storage_adapter=storage_adapter,
     )
 
 

@@ -1,35 +1,53 @@
-"""Stdio MCP server for KB Gap Learner.
+"""Stdio MCP server for KB Gap Learner (section 7 tools).
 
 Run with: uv run python -m server.mcp_server
-Only JSON-RPC is written to stdout; never print debug text here.
+Only JSON-RPC is written to stdout; never print debug text here. All storage
+goes through the KnowledgeStore Protocol; rules come from server/rules.py.
 """
 
 from __future__ import annotations
 
+import json
 import urllib.error
 import urllib.request
 import uuid
-from dataclasses import replace
+from dataclasses import asdict, replace
 from html.parser import HTMLParser
+from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-from server import db
+from server.config import ROOT, settings
 from server.embeddings import embed_text
 from server.rules import Decision, EntryProposal, decide_entry, is_irs_url, normalize_text
+from server.store import (
+    EntryInput,
+    GapInput,
+    KnowledgeStore,
+    get_store,
+)
 
 mcp = MCPServer(
     "kb-gap-learner",
     instructions=(
         "irs.gov-backed knowledge base for unanswered 1099 tax questions. "
-        "Fetch source pages with fetch_source before submitting entries; "
+        "Fetch source pages with fetch_irs_page before submitting entries; "
         "submit_entry applies the server-side safety rules before writing."
     ),
 )
 
+store: KnowledgeStore = get_store()
+
 MAX_FETCH_BYTES = 2_000_000
 USER_AGENT = "kb-gap-learner/0.1 (irs.gov research)"
+TAVILY_URL = "https://api.tavily.com/search"
+MAX_GAPS_PER_RUN = 5
+VALID_GAP_STATUSES = ("open", "processed", "skipped", "deferred_deadline")
+
+
+def _record(value: Any) -> dict[str, Any]:
+    return asdict(value) if hasattr(value, "__dataclass_fields__") else value
 
 
 class _IRSRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -83,15 +101,111 @@ def clean_html(html: str) -> str:
     return parser.text()
 
 
+def _run_id() -> str:
+    return uuid.uuid4().hex[:12]
+
+
+def _combined_notes(notes: str | None, decision: Decision) -> str:
+    parts = [part.strip() for part in (notes or "", decision.reason) if part and part.strip()]
+    return " | ".join(parts)
+
+
+@mcp.tool()
+def load_gaps(path: str = "data/sample_gaps.json") -> dict[str, Any]:
+    """Import unanswered questions from a sample JSON file."""
+    target = Path(path)
+    if not target.is_absolute():
+        target = ROOT / target
+    if not target.is_file():
+        raise FileNotFoundError(f"Sample gaps file not found: {target}")
+
+    raw = json.loads(target.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise ValueError("Sample gaps file must contain a JSON list of questions.")
+
+    gaps: list[GapInput] = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            gaps.append(GapInput(question=item.strip()))
+        elif isinstance(item, dict) and str(item.get("question", "")).strip():
+            gaps.append(
+                GapInput(
+                    question=str(item["question"]).strip(),
+                    clean_question=item.get("clean_question"),
+                    fallback_reply=item.get("fallback_reply"),
+                )
+            )
+    created = store.add_gaps(gaps)
+    run_id = _run_id()
+    store.log_step(run_id, "load_gaps", "ok", f"loaded={len(created)}; source={target.name}")
+    return {"loaded": len(created), "gaps": [_record(gap) for gap in created], "run_id": run_id}
+
+
+@mcp.tool()
+def list_open_gaps(limit: int = MAX_GAPS_PER_RUN) -> list[dict[str, Any]]:
+    """Return unprocessed questions (maximum 5 per run)."""
+    capped = max(1, min(int(limit), MAX_GAPS_PER_RUN))
+    return [_record(gap) for gap in store.list_open_gaps(limit=capped)]
+
+
+@mcp.tool()
+def mark_gap(gap_id: int, status: str, reason: str = "") -> dict[str, Any]:
+    """Record a skip or outcome for one unanswered question."""
+    status = status.strip().lower()
+    if status not in VALID_GAP_STATUSES:
+        raise ValueError(f"status must be one of {VALID_GAP_STATUSES}.")
+    store.mark_gap(gap_id, status, reason.strip() or None)
+    run_id = _run_id()
+    store.log_step(run_id, "mark_gap", status, reason, gap_id=gap_id)
+    return {"gap_id": gap_id, "status": status, "reason": reason, "run_id": run_id}
+
+
 @mcp.tool()
 def search_kb(query: str, top_k: int = 5) -> list[dict[str, Any]]:
     """Find the most similar live knowledge-base entries for a query."""
-    return db.search_kb(query, top_k=top_k)
+    embedding = embed_text(query)
+    return [_record(entry) for entry in store.search_similar(embedding, top_k=top_k)]
 
 
 @mcp.tool()
-def fetch_source(url: str) -> dict[str, Any]:
-    """Fetch and cache text from an https irs.gov page; refuse all other domains."""
+def search_irs(query: str, limit: int = 5) -> list[dict[str, Any]]:
+    """Search irs.gov with Tavily, or explain the fallback when no key is set."""
+    if not settings.tavily_api_key:
+        return [
+            {
+                "note": "TAVILY_API_KEY is not set; use the host's web search restricted to site:irs.gov.",
+                "query": f"site:irs.gov {query}",
+            }
+        ]
+
+    payload = json.dumps(
+        {
+            "api_key": settings.tavily_api_key,
+            "query": f"site:irs.gov {query}",
+            "include_domains": ["irs.gov"],
+            "max_results": max(1, min(int(limit), 10)),
+        }
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        TAVILY_URL, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            body = json.loads(response.read().decode("utf-8"))
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Tavily search failed: {exc}") from exc
+
+    results = []
+    for item in body.get("results", []):
+        url = str(item.get("url", ""))
+        if is_irs_url(url):
+            results.append({"title": item.get("title", ""), "url": url, "snippet": item.get("content", "")})
+    return results
+
+
+@mcp.tool()
+def fetch_irs_page(url: str) -> dict[str, Any]:
+    """Fetch and store text from an https irs.gov page; refuse other domains."""
     if not is_irs_url(url):
         raise ValueError(f"Refused to fetch non-irs.gov URL: {url}")
 
@@ -111,7 +225,7 @@ def fetch_source(url: str) -> dict[str, Any]:
         raise RuntimeError(f"Could not fetch {url}: {exc}") from exc
 
     text = clean_html(raw)
-    db.cache_source_page(final_url, text)
+    store.save_page(final_url, text)
     return {
         "url": final_url,
         "requested_url": url,
@@ -119,11 +233,6 @@ def fetch_source(url: str) -> dict[str, Any]:
         "characters": len(text),
         "cached": True,
     }
-
-
-def _combined_notes(notes: str | None, decision: Decision) -> str:
-    parts = [part.strip() for part in (notes or "", decision.reason) if part and part.strip()]
-    return " | ".join(parts)
 
 
 @mcp.tool()
@@ -137,13 +246,17 @@ def submit_entry(
     gap_id: int | None = None,
     notes: str | None = None,
 ) -> dict[str, Any]:
-    """Apply the Section 6 rules to a proposed entry and save the server's decision.
+    """Apply section 6 rules and save the server's decision.
 
-    Page text is read only from source_pages (populated by fetch_source); the
-    caller cannot supply page text directly.
+    Fetched page text is read only from the store (populated by fetch_irs_page);
+    the caller cannot supply page text directly.
     """
     urls = [url.strip() for url in source_urls if isinstance(url, str) and url.strip()]
-    fetched_pages = db.get_fetched_pages(urls)
+    fetched_pages = {
+        url: text
+        for url in urls
+        if (text := store.get_page(url)) is not None
+    }
     proposal = EntryProposal(
         content=content,
         source_urls=urls,
@@ -161,34 +274,37 @@ def submit_entry(
         decision = preliminary
     else:
         embedding = embed_text(f"{topic}\n{content}")
-        similarity = db.find_nearest_live_similarity(embedding)
+        nearest = store.search_similar(embedding, top_k=1)
+        similarity = nearest[0].similarity if nearest else None
         decision = decide_entry(replace(proposal, best_similarity=similarity))
 
-    run_id = uuid.uuid4().hex[:12]
-    entry_notes = _combined_notes(notes, decision)
+    run_id = _run_id()
     entry_id: int | None = None
     if decision.status in ("live", "pending", "rejected"):
-        entry_id = db.insert_kb_entry(
-            topic=topic,
-            content=content,
-            source_urls=urls,
-            evidence=list(evidence),
-            tax_year=tax_year,
-            score=score,
-            status=decision.status,
-            added_by="auto",
-            notes=entry_notes,
-            embedding=embedding,
+        saved = store.save_entry(
+            EntryInput(
+                topic=topic,
+                content=content,
+                source_urls=urls,
+                evidence=list(evidence),
+                tax_year=tax_year,
+                score=score,
+                status=decision.status,
+                added_by="auto",
+                notes=_combined_notes(notes, decision),
+                embedding=embedding,
+            )
         )
+        entry_id = saved.id
 
     if gap_id is not None:
         gap_status = "skipped" if decision.status == "skipped" else "processed"
-        db.mark_gap(gap_id, gap_status, decision.reason)
+        store.mark_gap(gap_id, gap_status, decision.reason)
 
     detail = f"rule={decision.rule}; {decision.reason}"
     if similarity is not None:
         detail += f"; similarity={similarity:.4f}"
-    db.log_run_step(run_id, "submit_entry", decision.status, detail, gap_id=gap_id)
+    store.log_step(run_id, "submit_entry", decision.status, detail, gap_id=gap_id)
 
     return {
         "status": decision.status,
@@ -203,58 +319,49 @@ def submit_entry(
 
 @mcp.tool()
 def list_pending(limit: int = 20) -> list[dict[str, Any]]:
-    """List pending entries awaiting human approval or rejection."""
-    return db.list_pending(limit=limit)
+    """Show the review queue of pending entries."""
+    return [_record(entry) for entry in store.list_pending(limit=limit)]
 
 
 @mcp.tool()
 def review_entry(entry_id: int, action: str, notes: str = "") -> dict[str, Any]:
-    """Approve or reject one pending entry on the user's instruction."""
+    """Approve or reject one pending entry, only on the user's instruction."""
     action = action.strip().lower()
     if action not in ("approve", "reject"):
         raise ValueError("action must be 'approve' or 'reject'.")
 
-    entry = db.get_kb_entry(entry_id)
+    entry = next(
+        (item for item in store.list_pending(limit=1000) if item.id == entry_id),
+        None,
+    )
     if entry is None:
-        raise ValueError(f"Entry {entry_id} does not exist.")
-    if entry["status"] != "pending":
-        raise ValueError(f"Entry {entry_id} is '{entry['status']}', not pending.")
+        raise ValueError(f"Pending entry {entry_id} does not exist.")
 
     status = "live" if action == "approve" else "rejected"
-    added_by = "human" if action == "approve" else None
-    updated_notes = " | ".join(
-        part.strip() for part in (entry.get("notes") or "", notes) if part and part.strip()
+    added_by = "human" if action == "approve" else "auto"
+    combined = " | ".join(
+        part.strip() for part in (entry.notes or "", notes) if part and part.strip()
     )
-    embedding = embed_text(f"{entry['topic']}\n{entry['content']}") if action == "approve" else None
-    updated = db.update_kb_entry(
-        entry_id,
-        status=status,
-        added_by=added_by,
-        notes=updated_notes,
-        embedding=embedding,
+    embedding = embed_text(f"{entry.topic}\n{entry.content}") if action == "approve" else None
+    updated = store.review_entry(
+        entry_id, status=status, added_by=added_by, notes=combined, embedding=embedding
     )
-    run_id = uuid.uuid4().hex[:12]
-    db.log_run_step(run_id, "review_entry", status, f"action={action}; {notes}", gap_id=None)
-    return {"entry": updated, "action": action, "run_id": run_id}
+    run_id = _run_id()
+    store.log_step(run_id, "review_entry", status, f"action={action}; {notes}", gap_id=None)
+    return {"entry": _record(updated), "action": action, "run_id": run_id}
 
 
 @mcp.tool()
-def log_run_step(
-    run_id: str,
-    step: str,
-    result: str,
-    detail: str = "",
-    gap_id: int | None = None,
-) -> dict[str, Any]:
-    """Append one audit row to run_log."""
-    log_id = db.log_run_step(run_id, step, result, detail=detail, gap_id=gap_id)
+def run_report(run_id: str) -> dict[str, Any]:
+    """Summarize the audit steps recorded for one run."""
+    steps = store.get_run(run_id)
+    counts: dict[str, int] = {}
+    for step in steps:
+        counts[step.result] = counts.get(step.result, 0) + 1
     return {
-        "id": log_id,
         "run_id": run_id,
-        "gap_id": gap_id,
-        "step": step,
-        "result": result,
-        "detail": detail,
+        "steps": [_record(step) for step in steps],
+        "counts": counts,
     }
 
 

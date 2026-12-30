@@ -6,8 +6,7 @@ live KB entry; this module only decides what the server should do with a
 proposed entry. Checks run in the exact order of Section 6; first match wins.
 
 A "skipped" decision means the proposal is a duplicate and must not be written
-to kb_entries (whose status CHECK allows live, pending, rejected); the caller
-marks the gap question skipped instead.
+as a knowledge entry; the caller marks the gap question skipped instead.
 """
 
 from __future__ import annotations
@@ -72,7 +71,7 @@ class EntryProposal:
     # Maps final URLs fetched by our server to their extracted page text.
     # A source URL must be a key here to count as "fetched by the server".
     fetched_pages: Mapping[str, str] = field(default_factory=dict)
-    # Highest cosine similarity to an existing live kb_entries row, or None.
+    # Highest cosine similarity to an existing live knowledge entry, or None.
     best_similarity: float | None = None
 
 
