@@ -10,13 +10,23 @@ A Claude plugin that takes questions the tax chatbot could not answer, researche
 
 **Not in this build:** web UI, live chatbot connection, deadline updates, state-by-state coverage, scheduled runs.
 
+## Current status
+
+| Phase | Scope | Status |
+|---|---|---|
+| 0 | Skeleton and Docker pgvector | Done |
+| 1 | Schema, config, embeddings wrapper, reset and seed scripts. Verified with Ollama nomic-embed-text at 768 dims (OpenAI returned 429, no credits) | Done |
+| 2 | Deterministic decision rules in server/rules.py | Done, ready for pytest |
+| 3 | MCP server over stdio on the KnowledgeStore adapter, with fake-store tests | Next |
+
 ## 2. Decisions and assumptions
 
 | Topic | Choice |
 |---|---|
 | Source | irs.gov only, enforced in code |
-| Database | Local Postgres with pgvector, in Docker (mock schema until @Abhi shares a sample) |
-| Embeddings | OpenAI text-embedding-3-small (1536). Fallback: local Ollama nomic-embed-text (768) |
+| Database | Local Postgres with pgvector, in Docker (mock 4-table schema until the office one is shared) |
+| Storage access | Only through the KnowledgeStore adapter, chosen by STORAGE_ADAPTER=postgres_pgvector |
+| Embeddings | Now: local Ollama nomic-embed-text (768). Target: OpenAI text-embedding-3-small (1536) |
 | Reasoning | Claude on @dhaya's account. During development: OpenCode with a free model |
 | Scores | 0.85 and above auto-add, 0.60 to 0.85 review, below 0.60 reject |
 | Human review | Only crucial entries (section 6) |
@@ -38,6 +48,8 @@ gap questions (file -> table)
       |
  [server rules]  domain, numbers, duplicates, crucial
       |
+ [KnowledgeStore adapter] -> database
+      |
   live  /  pending review  /  rejected  /  skipped
 ```
 
@@ -56,6 +68,9 @@ kb-gap-learner/
   agents/gap-classifier.md       cheap model
   agents/entry-judge.md          strongest model
   server/                        Python MCP server
+  server/rules.py                pure decision rules
+  server/store.py                KnowledgeStore Protocol
+  server/adapters/               one file per database schema
   db/schema.sql                  tables
   data/sample_gaps.json          demo questions
   data/seed_kb.json              a few IRS entries
@@ -72,6 +87,23 @@ The skills are written once. A sync script copies them into `.opencode/skills/` 
 
 ## 5. Data design
 
+### 5.1 Storage adapter
+
+`server/store.py` defines the `KnowledgeStore` Protocol, its plain record types and the adapter selection from `STORAGE_ADAPTER`. The MCP server, rules, skills and agents use only this. Table names and SQL stay inside the adapter.
+
+| Operation | Contract |
+|---|---|
+| add_gaps, list_open_gaps, mark_gap | Import, read and close unanswered questions |
+| save_page, get_page | Keep fetched IRS text for the number and evidence checks |
+| search_similar | Take a vector, return live entries with cosine similarity (higher is closer) |
+| save_entry | Save as live, pending or rejected. Only live entries are searchable |
+| list_pending, review_entry | Review queue |
+| log_step, get_run | Audit trail and report |
+
+The adapter does not call models or apply rules. Embeddings are created outside it and passed in.
+
+### 5.2 Mock schema (postgres_pgvector adapter)
+
 | Table | Columns | Purpose |
 |---|---|---|
 | kb_entries | id, topic, content, source_urls, evidence, tax_year, status (live, pending, rejected), score, added_by (seed, auto, human), notes, embedding, created_at | Knowledge and review queue |
@@ -79,7 +111,7 @@ The skills are written once. A sync script copies them into `.opencode/skills/` 
 | source_pages | url, text, fetched_at | Cache, and proof for number checks |
 | run_log | id, run_id, gap_id, step, result, detail, created_at | Audit trail |
 
-The vector size comes from a setting, so switching embedding model means: change the setting, reset the table, re-embed.
+The vector size comes from EMBEDDING_DIM. See section 15 before changing it.
 
 ## 6. Decision rules (in server code)
 
@@ -177,19 +209,31 @@ Normalize commas, currency signs and percentages in the number check.
 
 **Done when:** every test passes, and an invented number is rejected.
 
-### Phase 3: MCP server
+### Phase 3: MCP server (next)
+
+Run the Phase 2 tests with pytest first.
 
 ```
-Do Phase 3 only. Build the MCP server (stdio) with the official Python
-MCP SDK exposing the tools in section 7, run with uv. submit_entry must
-use the Phase 2 rules. fetch_irs_page must allow only irs.gov and its
-subdomains over https, check the final URL after redirects, and store
-the text. Register the server in opencode.json and .mcp.json (use the
-plugin root variable for paths in .mcp.json). Check current docs for
-both config formats.
+Read docs/BUILD_PLAN.md sections 5, 6 and 7. Do Phase 3 only.
+First inspect the existing code and reuse server/rules.py, the settings
+and the embeddings wrapper.
+1. Write server/store.py: a KnowledgeStore Protocol (section 5.1), plain
+   record types, and a factory that reads STORAGE_ADAPTER.
+2. Write server/adapters/postgres_pgvector.py for the current mock schema.
+   All SQL for the server goes here. Do not change the schema.
+3. Write the MCP server (stdio, official Python MCP SDK, run with uv)
+   exposing the tools in section 7. It uses only the Protocol.
+   submit_entry must use rules.py.
+4. fetch_irs_page allows only https irs.gov and subdomains, checks the
+   final URL after redirects, and saves the text through the store.
+5. Write an in-memory fake store and tests for the tools. They must run
+   without Docker, Ollama or internet.
+Add STORAGE_ADAPTER=postgres_pgvector to .env.example. Register the
+server in opencode.json and .mcp.json (plugin root variable for paths),
+checking current docs for both formats.
 ```
 
-**Done when:** OpenCode lists the tools, and fetching a non-IRS URL is refused.
+**Done when:** fake-store tests pass, OpenCode lists the tools against Postgres, a non-IRS URL is refused, and no SQL or table name appears outside the adapter (database setup scripts excepted).
 
 ### Phase 4: Skills and agents
 
@@ -264,3 +308,25 @@ script that builds a zip of the plugin without .env, caches or .git.
 - Claude Code or Cowork on your side?
 - Can we get an OpenAI key, and is a Tavily key acceptable?
 - Who approves pending entries?
+
+## 14. Handover: moving to the office database
+
+1. Get the office schema, chunking method, distance metric, embedding model, and whether you may add tables.
+2. Add one file, `server/adapters/<office_name>.py`, implementing every KnowledgeStore operation.
+3. Register its name in the factory (one line) and set `STORAGE_ADAPTER` and the connection setting in `.env`.
+4. Map what the office schema lacks. Pending entries, fetched pages, gaps and logs can live in separate side tables. Pending or rejected text must never be visible to the chatbot.
+5. Return cosine similarity from search_similar, whatever metric the database uses, so the thresholds keep their meaning.
+6. Test on a dev copy first. Do not run the mock reset or seed scripts against the office database.
+
+The server, rules, skills and agents should not need changes. If the office chunking or required fields don't fit the Protocol, change the Protocol deliberately and update the fake store too.
+
+## 15. Handover: switching to OpenAI 1536 dims
+
+1. Confirm the OpenAI key has credits.
+2. Export any learned or approved entries you want to keep. A reset deletes them.
+3. In `.env`, set `EMBEDDING_PROVIDER=openai` and `EMBEDDING_DIM=1536`.
+4. On the mock database only, run the reset script, then the seed script.
+5. Re-embed the exported entries with the new model. Never mix vectors from two models.
+6. Re-tune the similarity thresholds (0.90 and 0.75) using known duplicate, related and unrelated pairs, then re-run the tests.
+
+On the office database, do not reset. Its existing vectors should already use this model (confirm), so only re-embed entries this plugin created with another one.
