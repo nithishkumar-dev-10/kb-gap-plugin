@@ -1,0 +1,14 @@
+[project]
+name = "kb-gap-learner"
+version = "0.1.0"
+description = "KB Gap Learner: irs.gov-backed knowledge base for unanswered tax questions"
+requires-python = ">=3.11"
+dependencies = [
+    "psycopg[binary]>=3.2",
+    "pgvector>=0.3",
+    "openai>=1.0",
+    "python-dotenv>=1.0",
+]
+
+[tool.uv]
+package = false

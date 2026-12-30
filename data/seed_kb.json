@@ -1,0 +1,38 @@
+[
+  {
+    "topic": "UNVERIFIED PLACEHOLDER: Form 1099-NEC nonemployee compensation",
+    "content": "UNVERIFIED PLACEHOLDER — Do not use in the demo until checked on irs.gov. This entry stands in for a short answer about when a payer must file Form 1099-NEC to report nonemployee compensation. Replace with 2 to 5 sentences taken only from the fetched irs.gov page, including any filing threshold and exact evidence sentences.",
+    "source_urls": [
+      "https://www.irs.gov/forms-pubs/about-form-1099-nec"
+    ],
+    "evidence": [
+      "UNVERIFIED PLACEHOLDER — replace with an exact sentence from the fetched irs.gov About Form 1099-NEC page."
+    ],
+    "tax_year": 2025,
+    "notes": "UNVERIFIED PLACEHOLDER. Verify every statement and number on irs.gov before the demo."
+  },
+  {
+    "topic": "UNVERIFIED PLACEHOLDER: Form 1099-MISC rents royalties and other income",
+    "content": "UNVERIFIED PLACEHOLDER — Do not use in the demo until checked on irs.gov. This entry stands in for a short answer about what types of income are reported on Form 1099-MISC and when a payer must file it. Replace with 2 to 5 sentences taken only from the fetched irs.gov page, including any threshold and exact evidence sentences.",
+    "source_urls": [
+      "https://www.irs.gov/forms-pubs/about-form-1099-misc"
+    ],
+    "evidence": [
+      "UNVERIFIED PLACEHOLDER — replace with an exact sentence from the fetched irs.gov About Form 1099-MISC page."
+    ],
+    "tax_year": 2025,
+    "notes": "UNVERIFIED PLACEHOLDER. Verify every statement and number on irs.gov before the demo."
+  },
+  {
+    "topic": "UNVERIFIED PLACEHOLDER: Form 1099-K third party payment networks",
+    "content": "UNVERIFIED PLACEHOLDER — Do not use in the demo until checked on irs.gov. This entry stands in for a short answer about when payment card and third-party network transactions are reported on Form 1099-K. Replace with 2 to 5 sentences taken only from the fetched irs.gov page, including any reporting threshold and exact evidence sentences.",
+    "source_urls": [
+      "https://www.irs.gov/forms-pubs/about-form-1099-k"
+    ],
+    "evidence": [
+      "UNVERIFIED PLACEHOLDER — replace with an exact sentence from the fetched irs.gov About Form 1099-K page."
+    ],
+    "tax_year": 2025,
+    "notes": "UNVERIFIED PLACEHOLDER. Verify every statement and number on irs.gov before the demo."
+  }
+]
