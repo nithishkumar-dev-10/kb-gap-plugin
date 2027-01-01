@@ -77,7 +77,7 @@ def run_write_test() -> list[str]:
         raise ValueError("The selected storage adapter does not support --write-test.")
     results = write_test()
     for item in results:
-        print(f"Wrote and found id={item['id']} in collection {item['name']!r}; rolled back.")
+        print(f"Wrote and found id={item['id']} in collection {item['collection']!r}; rolled back.")
     return []
 
 

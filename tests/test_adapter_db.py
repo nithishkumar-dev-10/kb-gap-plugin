@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 
+import psycopg
 import pytest
 from pgvector import Vector
 
@@ -238,7 +239,10 @@ class _FakeConnection:
 
     @contextmanager
     def transaction(self):
-        yield self
+        try:
+            yield self
+        except psycopg.Rollback:
+            self.rolled_back = True
 
     def execute(self, sql, params=None):
         self.statements.append((sql, params))

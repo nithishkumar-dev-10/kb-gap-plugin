@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator, Sequence
@@ -362,7 +363,9 @@ class PostgresPgVectorStore:
                             f"the inserted id {new_id!r}."
                         )
                     results.append({"collection": collection.name, "id": new_id})
-                conn.rollback()
+                # psycopg3 forbids explicit rollback() inside a Transaction
+                # context; Rollback tells it to roll back cleanly.
+                raise psycopg.Rollback()
         return results
 
     def search_similar(
@@ -508,9 +511,11 @@ class PostgresPgVectorStore:
                     entry.embedding,
                 ),
             ).fetchone()
+            saved = _entry_row(row)
             if entry.status == "live":
-                self._knowledge_insert(conn, entry)
-        return _entry_row(row)
+                # §5.2: insert_sql returns the live id as text, matching search_sql.
+                saved = replace(saved, id=self._knowledge_insert(conn, entry))
+            return saved
 
     def list_pending(self, limit: int = 20) -> list[KBEntry]:
         with self._connect() as conn:
