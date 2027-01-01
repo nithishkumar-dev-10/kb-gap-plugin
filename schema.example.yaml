@@ -1,13 +1,26 @@
 # Copy to $KB_CONFIG_DIR/schema.yaml (default ~/.kb-gap-plugin/schema.yaml)
-# and edit for the database you are connecting to (sections 5.2, 14).
-# Only the knowledge table is mapped; plugin-owned tables stay separate.
+# and write one block per data collection (sections 5.2, 14).
+#
+# search_sql inputs: vector, limit. Returns: id, content, source, similarity
+# (cosine, 1 - (a <=> b), higher is closer).
+# insert_sql inputs (use any): topic, content, source, tax_year, score,
+# added_by, vector. Returns the new id as text.
+# Write a literal percent sign in SQL as %%.
 
-knowledge_tables:
-  - name: kb_entries
-    columns:
-      id: id
-      text: content
-      vector: embedding
-      source: source_urls
-    fixed_values:
-      status: live
+collections:
+  - name: kb_entries            # mock example
+    description: US tax answers about 1099 forms
+    search_sql: |
+      SELECT id::text AS id, content, source_urls[1] AS source,
+             1 - (embedding <=> %(vector)s::vector) AS similarity
+      FROM kb_entries
+      WHERE status = 'live'
+      ORDER BY embedding <=> %(vector)s::vector
+      LIMIT %(limit)s
+    insert_sql: |
+      INSERT INTO kb_entries
+        (topic, content, source_urls, tax_year, status, score, added_by, embedding)
+      VALUES
+        (%(topic)s, %(content)s, ARRAY[%(source)s], %(tax_year)s, 'live',
+         %(score)s, %(added_by)s, %(vector)s::vector)
+      RETURNING id::text

@@ -1,38 +1,43 @@
 [
   {
-    "topic": "UNVERIFIED PLACEHOLDER: Form 1099-NEC nonemployee compensation",
-    "content": "UNVERIFIED PLACEHOLDER — Do not use in the demo until checked on irs.gov. This entry stands in for a short answer about when a payer must file Form 1099-NEC to report nonemployee compensation. Replace with 2 to 5 sentences taken only from the fetched irs.gov page, including any filing threshold and exact evidence sentences.",
+    "topic": "Form 1099-NEC nonemployee compensation",
+    "content": "Use Form 1099-NEC to report nonemployee compensation. You must also file Form 1099-NEC for each person from whom you have withheld any federal income tax (report in box 4) under the backup withholding rules regardless of the amount of the payment. You can furnish each recipient with a single payee statement reporting all Form 1099-NEC payment types. You are required to furnish the payee statements and file with the IRS by January 31.",
     "source_urls": [
-      "https://www.irs.gov/forms-pubs/about-form-1099-nec"
+      "https://www.irs.gov/forms-pubs/about-form-1099-nec",
+      "https://www.irs.gov/instructions/i1099mec"
     ],
     "evidence": [
-      "UNVERIFIED PLACEHOLDER — replace with an exact sentence from the fetched irs.gov About Form 1099-NEC page."
+      "Use Form 1099-NEC to report nonemployee compensation.",
+      "You are required to furnish the payee statements and file with the IRS by January 31."
     ],
-    "tax_year": 2025,
-    "notes": "UNVERIFIED PLACEHOLDER. Verify every statement and number on irs.gov before the demo."
+    "tax_year": null,
+    "notes": "Verified word for word on the IRS About Form 1099-NEC page and Instructions for Forms 1099-MISC and 1099-NEC (12/2026)."
   },
   {
-    "topic": "UNVERIFIED PLACEHOLDER: Form 1099-MISC rents royalties and other income",
-    "content": "UNVERIFIED PLACEHOLDER — Do not use in the demo until checked on irs.gov. This entry stands in for a short answer about what types of income are reported on Form 1099-MISC and when a payer must file it. Replace with 2 to 5 sentences taken only from the fetched irs.gov page, including any threshold and exact evidence sentences.",
+    "topic": "Form 1099-MISC miscellaneous information and direct sales",
+    "content": "File Form 1099-MISC for each person to whom you have paid during the year: At least $10 in royalties or broker payments in lieu of dividends or tax-exempt interest. In addition, use Form 1099-MISC to report that you made direct sales of at least $5,000 of consumer products to a buyer for resale anywhere other than a permanent retail establishment. If you are required to file Form 1099-MISC, you must furnish a statement to the recipient. You are required to furnish the payee statements by January 31 and file with the IRS by February 28 (March 31, if filing electronically).",
     "source_urls": [
-      "https://www.irs.gov/forms-pubs/about-form-1099-misc"
+      "https://www.irs.gov/forms-pubs/about-form-1099-misc",
+      "https://www.irs.gov/instructions/i1099mec"
     ],
     "evidence": [
-      "UNVERIFIED PLACEHOLDER — replace with an exact sentence from the fetched irs.gov About Form 1099-MISC page."
+      "In addition, use Form 1099-MISC to report that you made direct sales of at least $5,000 of consumer products to a buyer for resale anywhere other than a permanent retail establishment.",
+      "You are required to furnish the payee statements by January 31 and file with the IRS by February 28 (March 31, if filing electronically)."
     ],
-    "tax_year": 2025,
-    "notes": "UNVERIFIED PLACEHOLDER. Verify every statement and number on irs.gov before the demo."
+    "tax_year": null,
+    "notes": "Verified word for word on the IRS About Form 1099-MISC page and Instructions for Forms 1099-MISC and 1099-NEC (12/2026)."
   },
   {
-    "topic": "UNVERIFIED PLACEHOLDER: Form 1099-K third party payment networks",
-    "content": "UNVERIFIED PLACEHOLDER — Do not use in the demo until checked on irs.gov. This entry stands in for a short answer about when payment card and third-party network transactions are reported on Form 1099-K. Replace with 2 to 5 sentences taken only from the fetched irs.gov page, including any reporting threshold and exact evidence sentences.",
+    "topic": "Form 1099-K payment card and third party network transactions",
+    "content": "A payment settlement entity (PSE) must file Form 1099-K for payments made in settlement of reportable payment transactions for each calendar year. A PSE makes a payment in settlement of a reportable payment transaction, that is, any payment card or third party network transaction, if the PSE submits the instruction to transfer funds to the account of the participating payee to settle the reportable payment transaction.",
     "source_urls": [
       "https://www.irs.gov/forms-pubs/about-form-1099-k"
     ],
     "evidence": [
-      "UNVERIFIED PLACEHOLDER — replace with an exact sentence from the fetched irs.gov About Form 1099-K page."
+      "A payment settlement entity (PSE) must file Form 1099-K for payments made in settlement of reportable payment transactions for each calendar year.",
+      "A PSE makes a payment in settlement of a reportable payment transaction, that is, any payment card or third party network transaction, if the PSE submits the instruction to transfer funds to the account of the participating payee to settle the reportable payment transaction."
     ],
-    "tax_year": 2025,
-    "notes": "UNVERIFIED PLACEHOLDER. Verify every statement and number on irs.gov before the demo."
+    "tax_year": null,
+    "notes": "Verified word for word on the IRS About Form 1099-K page."
   }
 ]

@@ -17,8 +17,9 @@ A Claude plugin for Phase 2 (search and score):
 
 ## Key info
 - **Domain:** US tax. First scope: 1099 forms (proposed, to be confirmed)
-- **Database:** Postgres with pgvector, no separate vector database. Currently a mock 4-table schema
-- **Storage:** `KnowledgeStore` adapter (`STORAGE_ADAPTER=postgres_pgvector`), with table and column names read from `schema.yaml`
+- **Database:** Postgres with pgvector, no separate vector database. Mock 4-table schema for now; their collections have different schemas
+- **Storage:** `KnowledgeStore` adapter; each collection's search and insert SQL is set in `schema.yaml`
+- **Similarity:** cosine
 - **Embeddings:** now local Ollama `nomic-embed-text` (768), since OpenAI returned `429` (no credits). Target: OpenAI `text-embedding-3-small` (1536)
 - **Models:** Claude on @dhaya's account; OpenCode with a free model while developing
 - **Scores:** 0.85+ auto-add, 0.60 to 0.85 review, below 0.60 reject
@@ -28,25 +29,27 @@ A Claude plugin for Phase 2 (search and score):
 ## Progress
 - **Phase 0** (skeleton, Docker pgvector): done
 - **Phase 1** (schema, config, embeddings, reset and seed): done
-- **Phase 2** (decision rules in `server/rules.py`): done, ready for pytest
-- **Phase 3** (MCP server, `schema.yaml` adapter, check command, tests): next
+- **Phase 2** (decision rules in `server/rules.py`, including the §6 collection rule): done
+- **Phase 3** (MCP server, configurable `schema.yaml`, `kb_gap` tables, check command, tests): done offline; `check` and `check --write-test` still to run against a live pgvector DB
 
-## Works on both machines
+## Working with their database
 Same code everywhere. Only `.env` and `schema.yaml` differ, kept in `~/.kb-gap-plugin/` (or `KB_CONFIG_DIR`).
 
-- **One-table pgvector layout:** edit `schema.yaml`, run the check command, test
-- **Several tables, or documents and chunks:** extra adapter code
-- **Other databases:** a new adapter
-- Pending entries and logs stay in the plugin's own tables
+For each data collection, add one block to `schema.yaml`: name, description, search SQL and insert SQL. Then run the check command and the write test on a dev database.
 
-It is not "any schema", and it has only been planned for the mock layout so far.
+- **YAML only:** different names, documents and chunks (one chunk per entry), required fixed values
+- **Extra code:** splitting text into many chunks, calculated values, saving through an API
+- **Not supported yet:** databases without Postgres and pgvector
+- Pending entries, gaps, pages and logs go in the plugin's own `kb_gap` schema
+
+It is not "any schema". Each collection is confirmed only after testing.
 
 ## Handover
-**Office database:** fill in `.env` and `schema.yaml`, run the check, test on their dev database. Never run the mock reset there.
+**Their database:** fill in `.env` and `schema.yaml`, create the `kb_gap` tables, run both checks, confirm the chatbot finds a test entry. Never run the mock reset there.
 
-**Back to OpenAI:** export entries to keep, set `EMBEDDING_PROVIDER=openai` and `EMBEDDING_DIM=1536`, reset and seed the mock database only, re-embed, re-tune thresholds and re-test.
+**Embeddings:** use OpenAI `text-embedding-3-small` (1536) there and re-tune thresholds.
 
-Full steps: sections 14 and 15 of `BUILD_PLAN.md`.
+Full steps: sections 5 and 14 of `BUILD_PLAN.md`.
 
 ## Dates and people
 - **30 Dec, evening:** progress check with @dhaya
@@ -54,7 +57,8 @@ Full steps: sections 14 and 15 of `BUILD_PLAN.md`.
 - **@Abhi:** to share the vector DB sample
 
 ## Still open
-- Table schema and chunking: one table, several, or documents and chunks?
+- Schema, purpose and chunking of each collection (the team will send it)
+- Permission to create the `kb_gap` schema
 - Where real unanswered questions come from
 - Lower-cost approach (cheap classifier with daily batch learning)
 - How sources are vetted beyond irs.gov

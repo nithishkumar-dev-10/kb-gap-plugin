@@ -1,13 +1,16 @@
-"""Read-only configuration and database check (section 5.3, 14).
+"""Read-only configuration and database check (sections 5.2, 5.3, 14).
 
-Verifies DB connectivity, pgvector, table existence, required columns and
-vector dimension against EMBEDDING_DIM. Makes zero writes.
+Verifies DB connectivity, pgvector, every collection's search_sql (four
+returned fields and vector dimension vs EMBEDDING_DIM), and the plugin-owned
+kb_gap tables. Makes zero writes unless --write-test is passed (dev only).
 
 Run with: uv run python -m server.check
+          uv run python -m server.check --write-test   # dev database only
 """
 
 from __future__ import annotations
 
+import sys
 from typing import Any
 
 from server.adapters.postgres_pgvector import vector_dimension
@@ -54,17 +57,39 @@ def run_check() -> list[str]:
     if not info["vector_installed"]:
         problems.append("pgvector extension is not installed in this database.")
 
-    print(f"Knowledge table: {info['knowledge']['name']}")
-    problems.extend(_check_table("knowledge table", info["knowledge"], expected_dim))
+    print(f"Collections ({len(info['collections'])}):")
+    for collection in info["collections"]:
+        print(f"  - {collection['name']}: {collection['description']}")
+        problems.extend(collection["problems"])
+
     for name, table_info in info["plugin_tables"].items():
-        print(f"Plugin table:    {name}")
+        print(f"Plugin table: {table_info['name']}")
         problems.extend(_check_table(f"plugin table {name}", table_info, expected_dim))
     return problems
 
 
-def main() -> None:
+def run_write_test() -> list[str]:
+    """Dev database only: insert_sql / search_sql round-trip, then roll back."""
+    print("WARNING: --write-test is for a dev database only (all writes roll back).")
+    store = get_store()
+    write_test = getattr(store, "write_test", None)
+    if write_test is None:
+        raise ValueError("The selected storage adapter does not support --write-test.")
+    results = write_test()
+    for item in results:
+        print(f"Wrote and found id={item['id']} in collection {item['name']!r}; rolled back.")
+    return []
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = sys.argv[1:] if argv is None else argv
+    if any(arg not in ("--write-test",) for arg in args):
+        print("Usage: python -m server.check [--write-test]")
+        raise SystemExit(2)
     try:
         problems = run_check()
+        if not problems and "--write-test" in args:
+            problems = run_write_test()
     except Exception as exc:
         print(f"FAIL: could not connect or inspect database: {exc}")
         raise SystemExit(1) from exc
@@ -78,7 +103,10 @@ def main() -> None:
             "KB_CONFIG_DIR/schema.yaml, and check EMBEDDING_DIM (section 15)."
         )
         raise SystemExit(1)
-    print("OK: connection, tables, columns and vector dimension match.")
+    if "--write-test" in args:
+        print("OK: check and insert/search round-trip passed (rolled back).")
+    else:
+        print("OK: connection, collections, tables, columns and vector dimension match.")
 
 
 if __name__ == "__main__":

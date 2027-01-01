@@ -30,6 +30,7 @@ EXPECTED_TOOLS = {
     "load_gaps",
     "list_open_gaps",
     "mark_gap",
+    "list_collections",
     "search_kb",
     "search_irs",
     "fetch_irs_page",
@@ -91,13 +92,21 @@ class FakeStore:
     def get_page(self, url: str) -> str | None:
         return self.pages.get(url)
 
-    def search_similar(self, embedding, top_k: int = 5, min_similarity: float = 0.0):
+    def search_similar(
+        self,
+        embedding,
+        top_k: int = 5,
+        min_similarity: float = 0.0,
+        collection: str | None = None,
+    ):
         if self.similarity < min_similarity:
             return []
         live = [
             replace(entry, similarity=self.similarity)
             for entry in self.entries
-            if entry.status == "live" and entry.id in self.embeddings
+            if entry.status == "live"
+            and entry.id in self.embeddings
+            and (collection is None or entry.collection == collection)
         ]
         return live[:top_k]
 
@@ -114,6 +123,8 @@ class FakeStore:
             score=entry.score,
             added_by=entry.added_by or "auto",
             notes=entry.notes,
+            reason=entry.reason,
+            collection=entry.collection,
         )
         self.entries.append(saved)
         if entry.embedding is not None:
@@ -125,7 +136,7 @@ class FakeStore:
 
     def review_entry(
         self,
-        entry_id: int,
+        entry_id: int | str,
         status: str,
         added_by: str | None = None,
         notes: str | None = None,
@@ -172,6 +183,7 @@ def add_live_entry(store: FakeStore) -> KBEntry:
             score=0.95,
             status="live",
             added_by="seed",
+            collection="kb_entries",
             embedding=[0.1] * settings.embedding_dim,
         )
     )
@@ -187,6 +199,7 @@ def base_submission(**overrides):
         score=0.92,
         gap_id=None,
         notes="from demo batch",
+        collection="kb_entries",
     )
     kwargs.update(overrides)
     return kwargs
@@ -238,7 +251,7 @@ def test_all_section_7_tools_registered():
     assert "page_text" not in submit.input_schema["properties"]
     assert set(submit.input_schema["properties"]) == {
         "topic", "content", "source_urls", "evidence",
-        "tax_year", "score", "gap_id", "notes",
+        "tax_year", "score", "gap_id", "notes", "collection",
     }
 
 
@@ -436,6 +449,12 @@ def test_load_gaps_and_list_open_gaps(fake_store, tmp_path):
         mcp_server.mark_gap(1, "bogus")
 
 
+def test_list_collections_reports_schema_yaml(fake_store):
+    collections = mcp_server.list_collections()
+    assert [item["name"] for item in collections] == ["kb_entries"]
+    assert all(item["description"] for item in collections)
+
+
 def test_search_kb_uses_store_similarity(fake_store):
     add_live_entry(fake_store)
     fake_store.similarity = 0.88
@@ -443,6 +462,96 @@ def test_search_kb_uses_store_similarity(fake_store):
     assert len(matches) == 1
     assert matches[0]["similarity"] == 0.88
     assert matches[0]["status"] == "live"
+
+
+def test_search_kb_selects_collection_and_rejects_unknown(fake_store, monkeypatch, tmp_path):
+    from server.config import load_schema_config
+
+    schema = tmp_path / "schema.yaml"
+    schema.write_text(
+        "collections:\n"
+        "  - name: kb_entries\n    description: mock answers\n"
+        "    search_sql: SELECT 1\n    insert_sql: SELECT 1\n"
+        "  - name: irs_chunks\n    description: 100%% verbatim chunks\n"
+        "    search_sql: SELECT 1\n    insert_sql: SELECT 1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(mcp_server, "load_schema_config", lambda: load_schema_config(schema))
+    add_live_entry(fake_store)
+    assert len(mcp_server.search_kb("1099-NEC", collection="kb_entries")) == 1
+    assert mcp_server.search_kb("1099-NEC", collection="irs_chunks") == []
+    with pytest.raises(ValueError, match="not in schema.yaml"):
+        mcp_server.search_kb("1099-NEC", collection="unknown_collection; DROP TABLE x")
+
+
+@pytest.mark.parametrize(
+    ("collection", "expected_status", "expected_rule"),
+    [
+        (None, "pending", "collection_missing"),
+        ("   ", "pending", "collection_missing"),
+        ("unknown_collection", "pending", "collection_unknown"),
+    ],
+)
+def test_submit_entry_applies_collection_rule(fake_store, collection, expected_status, expected_rule):
+    result = mcp_server.submit_entry(**base_submission(collection=collection))
+    assert result["status"] == expected_status
+    assert result["rule"] == expected_rule
+    assert len(fake_store.entries) == 1
+    assert fake_store.entries[0].collection == collection
+
+
+def test_documents_and_chunks_collections_via_yaml_only(fake_store, monkeypatch, tmp_path):
+    schema = tmp_path / "schema.yaml"
+    sql = (
+        "SELECT id::text AS id, content, source, "
+        "1 - (embedding <=> %(vector)s::vector) AS similarity "
+        "FROM {table} LIMIT %(limit)s"
+    )
+    insert = (
+        "INSERT INTO {table} (topic, content, source, embedding) "
+        "VALUES (%(topic)s, %(content)s, %(source)s, %(vector)s::vector) "
+        "RETURNING id::text"
+    )
+    schema.write_text(
+        "\n".join(
+            [
+                "collections:",
+                "  - name: irs_documents",
+                "    description: whole IRS documents",
+                f"    search_sql: {sql.format(table='irs_documents')!r}",
+                f"    insert_sql: {insert.format(table='irs_documents')!r}",
+                "  - name: irs_chunks",
+                "    description: 100%% verbatim IRS chunks",
+                f"    search_sql: {sql.format(table='irs_chunks')!r}",
+                f"    insert_sql: {insert.format(table='irs_chunks')!r}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    from server.config import load_schema_config
+
+    monkeypatch.setattr(mcp_server, "load_schema_config", lambda: load_schema_config(schema))
+    assert [item["name"] for item in mcp_server.list_collections()] == [
+        "irs_documents", "irs_chunks"
+    ]
+
+    doc = mcp_server.submit_entry(**base_submission(collection="irs_documents"))
+    assert doc["status"] == "live"
+    assert fake_store.entries[-1].collection == "irs_documents"
+
+    chunk = mcp_server.submit_entry(
+        **base_submission(content=CLEAN_CONTENT + " It is filed with the IRS.", collection="irs_chunks")
+    )
+    assert chunk["status"] == "live"
+    assert fake_store.entries[-1].collection == "irs_chunks"
+
+    # Collection selection is honoured; duplicate check searches all collections.
+    assert len(mcp_server.search_kb("1099-NEC", collection="irs_documents")) == 1
+    assert len(mcp_server.search_kb("1099-NEC", collection="irs_chunks")) == 1
+    fake_store.similarity = 0.95
+    duplicate = mcp_server.submit_entry(**base_submission(collection="irs_chunks"))
+    assert duplicate["status"] == "skipped"
+    assert duplicate["rule"] == "duplicate"
 
 
 def test_search_irs_without_key_explains_fallback(fake_store, monkeypatch):

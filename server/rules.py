@@ -73,6 +73,10 @@ class EntryProposal:
     fetched_pages: Mapping[str, str] = field(default_factory=dict)
     # Highest cosine similarity to an existing live knowledge entry, or None.
     best_similarity: float | None = None
+    # Collection chosen by the caller and the collection names in schema.yaml.
+    # A missing or unknown collection must wait for human review.
+    collection: str | None = None
+    known_collections: Sequence[str] = ()
 
 
 @dataclass(frozen=True)
@@ -201,7 +205,18 @@ def decide_entry(proposal: EntryProposal) -> Decision:
             f"Score {score:.2f} is below {SCORE_REJECT_BELOW:.2f}.",
         )
 
-    # 5. Nearly identical to a live entry (similarity >= 0.90).
+    # 5. Collection missing or not in schema.yaml.
+    chosen = proposal.collection.strip() if isinstance(proposal.collection, str) else ""
+    if not chosen:
+        return Decision("pending", "collection_missing", "No collection selected.")
+    if chosen not in proposal.known_collections:
+        return Decision(
+            "pending",
+            "collection_unknown",
+            f"Collection {chosen!r} is not in schema.yaml.",
+        )
+
+    # 6. Nearly identical to a live entry (similarity >= 0.90).
     if similarity is not None and similarity >= SIMILARITY_DUPLICATE_FROM:
         return Decision(
             "skipped",
@@ -209,7 +224,7 @@ def decide_entry(proposal: EntryProposal) -> Decision:
             f"Similarity {similarity:.2f} is at or above {SIMILARITY_DUPLICATE_FROM:.2f}.",
         )
 
-    # 6. Similar to a live entry (0.75 <= similarity < 0.90), possible conflict.
+    # 7. Similar to a live entry (0.75 <= similarity < 0.90), possible conflict.
     if similarity is not None and similarity >= SIMILARITY_CONFLICT_FROM:
         return Decision(
             "pending",
@@ -217,14 +232,14 @@ def decide_entry(proposal: EntryProposal) -> Decision:
             f"Similarity {similarity:.2f} may conflict with a live entry.",
         )
 
-    # 7. Crucial: dollar amount, percentage, threshold, limit or penalty.
+    # 8. Crucial: dollar amount, percentage, threshold, limit or penalty.
     category = crucial_category(entry_text)
     if category:
         return Decision(
             "pending", "crucial_detail", f"Crucial {category} requires human review."
         )
 
-    # 8. Score below 0.85.
+    # 9. Score below 0.85.
     if score < SCORE_AUTO_FROM:
         return Decision(
             "pending",
@@ -232,7 +247,7 @@ def decide_entry(proposal: EntryProposal) -> Decision:
             f"Score {score:.2f} is below {SCORE_AUTO_FROM:.2f}.",
         )
 
-    # 9. Otherwise live, added_by auto.
+    # 10. Otherwise live, added_by auto.
     return Decision(
         "live", "auto_live", f"All checks passed with score {score:.2f}.", added_by="auto"
     )

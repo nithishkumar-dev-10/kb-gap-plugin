@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -22,23 +22,31 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG_DIR = Path.home() / ".kb-gap-plugin"
 DEFAULT_STORAGE_ADAPTER = "postgres_pgvector"
 IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-REQUIRED_COLUMN_KEYS = ("id", "text", "vector", "source")
+VALID_PROVIDERS = ("openai", "ollama")
+REQUIRED_COLLECTION_KEYS = ("name", "description", "search_sql", "insert_sql")
 
 
 def validate_identifier(name: Any, label: str) -> str:
-    """Allowlist plain SQL identifiers so schema.yaml cannot inject SQL."""
+    """Allowlist plain SQL identifiers so config values cannot inject SQL."""
     if not isinstance(name, str) or not IDENTIFIER_RE.fullmatch(name):
         raise ValueError(f"Unsafe {label} in schema.yaml: {name!r}.")
     return name
 
 
 @dataclass(frozen=True)
-class KnowledgeTableMap:
-    """One mapped knowledge table from schema.yaml (section 5.2)."""
+class CollectionConfig:
+    """One collection from schema.yaml (section 5.2).
+
+    search_sql takes named parameters ``vector`` and ``limit`` and returns
+    id, content, source, similarity. insert_sql takes any of ``topic``,
+    ``content``, ``source``, ``tax_year``, ``score``, ``added_by``, ``vector``
+    and returns the new id as text. Write a literal percent sign as ``%%``.
+    """
 
     name: str
-    columns: dict[str, str]
-    fixed_values: dict[str, Any] = field(default_factory=dict)
+    description: str
+    search_sql: str
+    insert_sql: str
 
 
 @dataclass(frozen=True)
@@ -101,70 +109,46 @@ def load_settings() -> Settings:
     )
 
 
-VALID_PROVIDERS = ("openai", "ollama")
-
-
-def load_schema_config(schema_path: Path | str | None = None) -> list[KnowledgeTableMap]:
-    """Read and validate knowledge_tables from schema.yaml.
-
-    Exactly one knowledge table is supported now (section 5.2); zero or several
-    raise a clear error instead of guessing.
-    """
+def load_schema_config(schema_path: Path | str | None = None) -> list[CollectionConfig]:
+    """Read and validate the collections list from schema.yaml (section 5.2)."""
     path = Path(schema_path) if schema_path is not None else settings.schema_path
     if not path.is_file():
         raise FileNotFoundError(
             f"schema.yaml not found at {path}; copy schema.example.yaml into "
-            f"{settings.config_dir} and edit the table and column names."
+            f"{settings.config_dir} and edit it for your collections."
         )
 
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"{path}: top level of schema.yaml must be a mapping.")
-    tables = raw.get("knowledge_tables")
-    if not isinstance(tables, list):
-        raise ValueError(f"{path}: knowledge_tables must be a list.")
-    if len(tables) != 1:
-        raise ValueError(
-            f"{path}: knowledge_tables must contain exactly 1 item for now "
-            f"(got {len(tables)}). Multi-table layouts need adapter changes (section 5.2)."
+    items = raw.get("collections")
+    if not isinstance(items, list) or not items:
+        raise ValueError(f"{path}: 'collections' must be a non-empty list.")
+
+    collections: list[CollectionConfig] = []
+    seen: set[str] = set()
+    for index, item in enumerate(items):
+        label = f"{path}: collections[{index}]"
+        if not isinstance(item, dict):
+            raise ValueError(f"{label} must be a mapping.")
+        name = item.get("name")
+        if isinstance(name, str) and name.strip():
+            label = f"{path}: collection {name.strip()!r}"
+        for key in REQUIRED_COLLECTION_KEYS:
+            value = item.get(key)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{label}: missing or empty required field {key!r}.")
+        collection = CollectionConfig(
+            name=validate_identifier(name.strip(), f"collection name in {label}"),
+            description=item["description"].strip(),
+            search_sql=item["search_sql"].strip(),
+            insert_sql=item["insert_sql"].strip(),
         )
-
-    item = tables[0]
-    if not isinstance(item, dict):
-        raise ValueError(f"{path}: each knowledge_tables item must be a mapping.")
-
-    name = validate_identifier(item.get("name"), "table name")
-    raw_columns = item.get("columns")
-    if isinstance(raw_columns, dict):
-        columns = {
-            key: validate_identifier(raw_columns.get(key), f"column {key}")
-            for key in REQUIRED_COLUMN_KEYS
-        }
-    elif isinstance(raw_columns, list) and len(raw_columns) == len(REQUIRED_COLUMN_KEYS):
-        columns = {
-            key: validate_identifier(value, f"column {key}")
-            for key, value in zip(REQUIRED_COLUMN_KEYS, raw_columns)
-        }
-    else:
-        raise ValueError(
-            f"{path}: columns must be a mapping with {', '.join(REQUIRED_COLUMN_KEYS)} "
-            "or a list in that order."
-        )
-
-    raw_fixed = item.get("fixed_values", {})
-    if raw_fixed is None:
-        raw_fixed = {}
-    if not isinstance(raw_fixed, dict):
-        raise ValueError(f"{path}: fixed_values must be a mapping.")
-    fixed_values = {
-        validate_identifier(key, "fixed_values column"): value
-        for key, value in raw_fixed.items()
-    }
-    for key, value in fixed_values.items():
-        if isinstance(value, (dict, list)):
-            raise ValueError(f"{path}: fixed_values[{key!r}] must be a scalar.")
-
-    return [KnowledgeTableMap(name=name, columns=columns, fixed_values=fixed_values)]
+        if collection.name in seen:
+            raise ValueError(f"{label}: duplicate collection name {collection.name!r}.")
+        seen.add(collection.name)
+        collections.append(collection)
+    return collections
 
 
 settings = load_settings()

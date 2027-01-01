@@ -1,6 +1,6 @@
 # KB Gap Learner: End-to-End Build Plan
 
-**For:** Nithu | **Date:** 30 Dec 2026 | **Demo:** Thu 31 Dec 2026
+**For:** Nithu | **Date:** 30 Dec 2026 | **Updated:** 1 Jan 2027 | **Demo:** Thu 31 Dec 2026
 
 ## 1. Goal
 
@@ -16,15 +16,15 @@ A Claude plugin that takes questions the tax chatbot could not answer, researche
 |---|---|---|
 | 0 | Skeleton and Docker pgvector | Done |
 | 1 | Schema, config, embeddings wrapper, reset and seed scripts. Verified with Ollama nomic-embed-text at 768 dims (OpenAI returned 429, no credits) | Done |
-| 2 | Deterministic decision rules in server/rules.py | Done, ready for pytest |
-| 3 | MCP server over stdio, KnowledgeStore adapter driven by schema.yaml, check command, fake-store tests | Next |
+| 2 | Deterministic decision rules in server/rules.py, including the §6 collection rule | Done; 70 rule tests pass |
+| 3 | MCP server, KnowledgeStore adapter, per-collection SQL in schema.yaml, kb_gap tables, check command, tests | Done for offline checks (114 passed, 2 db tests skipped); `check` and `check --write-test` still to run on a live pgvector DB |
 
 ## 2. Decisions and assumptions
 
 | Topic | Choice |
 |---|---|
 | Source | irs.gov only, enforced in code |
-| Database | Local Postgres with pgvector, in Docker (mock 4-table schema until the office one is shared) |
+| Database | Postgres with pgvector. Local Docker with a mock schema now. Office collections have different schemas, each configured in schema.yaml |
 | Storage access | Only through the KnowledgeStore adapter, chosen by STORAGE_ADAPTER=postgres_pgvector |
 | Embeddings | Now: local Ollama nomic-embed-text (768). Target: OpenAI text-embedding-3-small (1536) |
 | Reasoning | Claude on @dhaya's account. During development: OpenCode with a free model |
@@ -96,35 +96,59 @@ The skills are written once. A sync script copies them into `.opencode/skills/` 
 |---|---|
 | add_gaps, list_open_gaps, mark_gap | Import, read and close unanswered questions |
 | save_page, get_page | Keep fetched IRS text for the number and evidence checks |
-| search_similar | Take a vector, return live entries with cosine similarity (higher is closer) |
-| save_entry | Save as live, pending or rejected. Only live entries are searchable |
+| search_similar | Take a vector, search one collection or all, return live entries with cosine similarity (higher is closer) |
+| save_entry | Live: run the collection's insert_sql. Pending or rejected: save in plugin tables with the collection name |
 | list_pending, review_entry | Review queue |
 | log_step, get_run | Audit trail and report |
 
 The adapter does not call models or apply rules. Embeddings are created outside it and passed in.
 
-### 5.2 schema.yaml: the layer in between
+### 5.2 schema.yaml: one block per collection
 
-The postgres_pgvector adapter reads table and column names from `schema.yaml` and builds the SQL from them. The MCP tools never change.
+Whoever sets up a database describes each data collection in `schema.yaml`: a name, a description, one search query and one insert statement. The code has no knowledge table or column names in it. The MCP tools never change.
 
-| Field | Meaning | Mock value |
-|---|---|---|
-| knowledge_tables | A list. One item for now | one item |
-| name | Table name | kb_entries |
-| columns: id, text, vector, source | Column names | id, content, embedding, source_urls |
-| fixed_values | Set on every insert and used as the search filter | status: live |
+```yaml
+collections:
+  - name: kb_entries            # mock example, committed as schema.example.yaml
+    description: US tax answers about 1099 forms
+    search_sql: |
+      SELECT id::text AS id, content, source_urls[1] AS source,
+             1 - (embedding <=> %(vector)s::vector) AS similarity
+      FROM kb_entries
+      WHERE status = 'live'
+      ORDER BY embedding <=> %(vector)s::vector
+      LIMIT %(limit)s
+    insert_sql: |
+      INSERT INTO kb_entries
+        (topic, content, source_urls, tax_year, status, score, added_by, embedding)
+      VALUES
+        (%(topic)s, %(content)s, ARRAY[%(source)s], %(tax_year)s, 'live',
+         %(score)s, %(added_by)s, %(vector)s::vector)
+      RETURNING id::text
+```
 
-Only the knowledge table is mapped. Pending and rejected entries, gap questions, fetched pages and logs live in plugin-owned tables, so unapproved text never reaches the chatbot. On the office database this needs permission to create those tables.
-
-| Layout | What it takes |
+| Contract | Rule |
 |---|---|
-| One table, different names | Edit schema.yaml only |
-| Several similar tables | Extend the adapter: list each table with a topic rule |
-| Documents and chunks | Extra adapter code for the join, inserts and chunking |
-| Triggers, generated values, API writes | Custom adapter code |
+| search_sql inputs | vector, limit |
+| search_sql returns | id, content, source, similarity (cosine, `1 - (a <=> b)`) |
+| insert_sql inputs (use any) | topic, content, source, tax_year, score, added_by, vector |
+| insert_sql returns | the new id as text |
+| Literal percent sign in SQL | Write `%%` |
+
+| Their layout | What it takes |
+|---|---|
+| Different table or column names | YAML only |
+| Documents and chunks, one chunk per entry | YAML only: join in search_sql, one `WITH ... INSERT` in insert_sql |
+| Required columns with fixed values | YAML only |
+| Long text split into many chunks, or calculated values | Extra code |
+| Saving only through their API | Extra code |
 | Not Postgres with pgvector | A new adapter |
 
-This is not "any schema". Verify each new layout on a dev database.
+This is not "any schema". A collection is supported once it passes the check command and the write test on a dev database, and their chatbot can find the test entry.
+
+**Plugin-owned tables:** pending and rejected entries, gap questions, fetched pages and logs go in a separate Postgres schema, `kb_gap`, so their tables are not altered and unapproved text never reaches the chatbot. This needs their permission.
+
+**Safety:** schema.yaml holds real SQL, so only trusted people may edit it. The model picks a collection name and never writes SQL. Values are always passed as parameters. Use a database user limited to reading and inserting on their tables, plus managing `kb_gap`.
 
 ### 5.3 Same code on every machine
 
@@ -137,10 +161,15 @@ This is not "any schema". Verify each new layout on a dev database.
 | Database in .env | Local Docker | Office dev database |
 | Embeddings in .env | Ollama, 768 | OpenAI, 1536 |
 
-A read-only check command tests the connection, tables, columns and vector size before anything runs.
+The check command has two modes:
+
+- **check** (read-only): connection, each search_sql runs, it returns the four fields, and the vector size matches EMBEDDING_DIM.
+- **check --write-test** (dev database only): runs each insert_sql, confirms search_sql finds the new row, then rolls back.
 
 
 ### 5.4 Mock schema
+
+The last three tables move to the `kb_gap` schema in Phase 3, with a new `kb_gap.pending_entries` table (entry fields, vector, collection, status, reason).
 
 | Table | Columns | Purpose |
 |---|---|---|
@@ -161,6 +190,7 @@ Check in this order. The first match wins.
 | A number in the entry is not on the fetched page | Rejected |
 | An evidence sentence is not on the fetched page | Rejected |
 | Score below 0.60 | Rejected |
+| Collection missing or not in schema.yaml | Pending |
 | Nearly identical to a live entry (similarity 0.90 or more) | Skipped as duplicate |
 | Similar to a live entry (0.75 to 0.90), possible conflict | Pending |
 | Crucial: dollar amount, percentage, threshold, limit or penalty | Pending |
@@ -178,17 +208,18 @@ Tax answers often contain amounts, so expect many pending entries. That is inten
 | load_gaps | Import the sample file |
 | list_open_gaps | Return unprocessed questions (maximum 5 per run) |
 | mark_gap | Record a skip and its reason |
-| search_kb | Find similar entries |
+| list_collections | Names and descriptions from schema.yaml |
+| search_kb | Find similar entries in one collection or all. Duplicate checks search all |
 | search_irs | Tavily search limited to irs.gov (if no key, use the host's web search) |
 | fetch_irs_page | Download and store a page; refuse other domains, including after redirects |
-| submit_entry | Apply section 6 and save |
+| submit_entry | Take a collection name, apply section 6 and save |
 | list_pending | Show the review queue |
-| review_entry | Approve or reject, only on the user's instruction |
+| review_entry | Approve or reject, only on the user's instruction. Approve runs that collection's insert_sql |
 | run_report | Summary of a run |
 
 ## 8. Plugin behaviour
 
-**learn-gaps:** list gaps, send them to the classifier, then for each useful one: check the KB, search, fetch, write 2 to 5 sentences from the page only, send to the judge, submit, and finally print a report table.
+**learn-gaps:** list gaps, send them to the classifier, then for each useful one: check the KB, search, fetch, pick the collection by its description, write 2 to 5 sentences from the page only, send to the judge, submit, and finally print a report table.
 
 **review-pending:** show each pending entry with its source link and reason. Wait for the person to say approve or reject.
 
@@ -247,7 +278,7 @@ Normalize commas, currency signs and percentages in the number check.
 
 **Done when:** every test passes, and an invented number is rejected.
 
-### Phase 3: MCP server (next)
+### Phase 3: MCP server and configurable schema (done)
 
 Run the Phase 2 tests with pytest first.
 
@@ -257,31 +288,33 @@ First inspect the existing code and reuse server/rules.py, the settings
 and the embeddings wrapper.
 1. Write server/store.py: a KnowledgeStore Protocol (section 5.1), plain
    record types, and a factory that reads STORAGE_ADAPTER.
-2. Write server/adapters/postgres_pgvector.py (section 5.2). Do not
-   hardcode the knowledge table: read knowledge_tables from schema.yaml
-   (a list, support exactly one item now and reject more with a clear
-   error). Safely quote names and pass values as parameters.
-3. Keep pending and rejected entries in a plugin-owned table. Add it
-   without changing the other mock tables.
-4. Load .env and schema.yaml from KB_CONFIG_DIR, default
-   ~/.kb-gap-plugin/. No machine-specific paths. Add
-   schema.example.yaml and update .env.example, including
-   STORAGE_ADAPTER=postgres_pgvector.
-5. Add a read-only check command: connection, table, columns and vector
-   size against EMBEDDING_DIM, with clear errors.
-6. Write the MCP server (stdio, official Python MCP SDK, run with uv)
+2. Write a schema.yaml loader: a list of collections, each with a unique
+   name, description, search_sql and insert_sql. Fail with a clear error
+   if anything is missing. Add schema.example.yaml from section 5.2.
+3. Write server/adapters/postgres_pgvector.py. Run the SQL from the
+   config and pass all values as named parameters. No knowledge table or
+   column names in Python. Run searches in read-only transactions.
+4. Update db/schema.sql and the reset script: gap_questions, source_pages,
+   run_log and a new pending_entries table go in the kb_gap schema.
+   Keep the mock kb_entries table.
+   Add a setup command that creates only the kb_gap tables.
+5. Add the "unknown collection is Pending" row to rules.py with a test.
+6. Load .env and schema.yaml from KB_CONFIG_DIR, default
+   ~/.kb-gap-plugin/. No machine-specific paths. Update .env.example,
+   including STORAGE_ADAPTER=postgres_pgvector.
+7. Add the check command and its --write-test mode (section 5.3).
+8. Write the MCP server (stdio, official Python MCP SDK, run with uv)
    exposing the tools in section 7. It uses only the Protocol.
-   submit_entry must use rules.py.
-7. fetch_irs_page allows only https irs.gov and subdomains, checks the
+9. fetch_irs_page allows only https irs.gov and subdomains, checks the
    final URL after redirects, and saves the text through the store.
-8. Write an in-memory fake store and tool tests that need no Docker,
-   Ollama or internet. Add one database test using a knowledge table with
-   different names, changing only the YAML.
+10. Write an in-memory fake store and tool tests that need no Docker,
+    Ollama or internet. Add database tests with a renamed table and a
+    documents-and-chunks pair, changing only the YAML.
 Register the server in opencode.json and .mcp.json (plugin root variable
 for paths), checking current docs for both formats.
 ```
 
-**Done when:** tests pass, the check command passes on the mock setup, a renamed table works by editing only schema.yaml, OpenCode lists the tools, and a non-IRS URL is refused.
+**Done when:** tests pass, both check modes pass on the mock setup, the renamed and two-table layouts work by editing only YAML, OpenCode lists the tools, and a non-IRS URL is refused.
 
 ### Phase 4: Skills and agents
 
@@ -332,6 +365,10 @@ script that builds a zip of the plugin without .env, caches or .git.
 | Non-IRS URL | Refused | |
 | Invented number | Rejected | |
 | Database stopped | Clear error, nothing written | |
+| Renamed table, YAML edit only | Works | |
+| Documents and chunks, YAML edit only | Works | |
+| Unknown collection | Pending | |
+| Broken SQL in YAML | Check fails, names the collection | |
 
 ## 11. If time runs short
 
@@ -350,25 +387,25 @@ script that builds a zip of the plugin without .env, caches or .git.
 
 ## 13. Open questions for @dhaya
 
-- Can @Abhi share the table schema and chunking method?
+- Can @Abhi share each collection's schema, purpose, required columns and chunking method?
+- Can we create the kb_gap schema in your database?
 - Where will real unanswered questions come from?
 - Is 1099 the right first scope?
 - Claude Code or Cowork on your side?
 - Can we get an OpenAI key, and is a Tavily key acceptable?
 - Who approves pending entries?
 
-## 14. Handover: moving to the office database
+## 14. Handover: setting up on their database
 
-1. Ask: is knowledge in one table, several similar tables, or documents and chunks? Get the structure (no real data), dummy rows, chunking method, distance metric and a dev database.
-2. Put `.env` and `schema.yaml` in the config folder on the office device.
-3. Fill in their table and column names and any fixed values. Confirm which values the chatbot needs to find a row.
-4. Run the check command. It writes nothing.
-5. Run the tests and demo questions on their dev database.
-6. If the layout is not one table, extend the adapter or add a new one (section 5.2), and test it.
+1. Get each collection's structure (no real data), dummy rows, purpose, required columns, chunking method and a dev database. Confirm permission for `kb_gap`.
+2. Put `.env` in the config folder: dev database URL, OpenAI key, `EMBEDDING_PROVIDER=openai`, `EMBEDDING_DIM=1536`.
+3. Copy `schema.example.yaml` to `schema.yaml` and write one block per collection (section 5.2).
+4. Run the plugin setup that creates only the `kb_gap` tables. It must not touch their tables.
+5. Run `check`, then `check --write-test`.
+6. Add one real test entry and confirm their chatbot finds it. Then remove it.
+7. Run the demo questions and re-tune the similarity thresholds.
 
-Do not run the mock reset or seed scripts there. The adapter must return cosine similarity whatever metric their index uses.
-
-Possible next step, not in this build: a `/setup-schema` command where Claude reads the table structure and drafts `schema.yaml`, and a person reviews it before use.
+Never run the mock reset or seed scripts there. Search must return cosine similarity, which matches the metric the team uses.
 
 ## 15. Handover: switching to OpenAI 1536 dims
 

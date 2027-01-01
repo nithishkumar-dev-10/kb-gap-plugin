@@ -1,9 +1,9 @@
 """KnowledgeStore Protocol, plain record types, and adapter selection.
 
 The MCP server, rules, skills and agents use only this interface. All storage
-details (table names and SQL) live inside server/adapters/. Adapters never call
-models or apply the decision rules: embeddings are created outside them and
-passed in.
+details (table names and SQL) live inside server/adapters/ and schema.yaml.
+Adapters never call models or apply the decision rules: embeddings are created
+outside them and passed in.
 """
 
 from __future__ import annotations
@@ -49,12 +49,14 @@ class EntryInput:
     status: str = "pending"
     added_by: str | None = None
     notes: str | None = None
+    reason: str | None = None
+    collection: str | None = None
     embedding: Sequence[float] | None = None
 
 
 @dataclass(frozen=True)
 class KBEntry:
-    id: int
+    id: str | int
     topic: str
     content: str
     source_urls: list[str] = field(default_factory=list)
@@ -64,6 +66,8 @@ class KBEntry:
     score: float | None = None
     added_by: str | None = None
     notes: str | None = None
+    reason: str | None = None
+    collection: str | None = None
     created_at: str | None = None
     similarity: float | None = None
 
@@ -98,6 +102,7 @@ class KnowledgeStore(Protocol):
         embedding: Sequence[float],
         top_k: int = 5,
         min_similarity: float = 0.0,
+        collection: str | None = None,
     ) -> list[KBEntry]: ...
 
     def save_entry(self, entry: EntryInput) -> KBEntry: ...
@@ -106,7 +111,7 @@ class KnowledgeStore(Protocol):
 
     def review_entry(
         self,
-        entry_id: int,
+        entry_id: int | str,
         status: str,
         added_by: str | None = None,
         notes: str | None = None,

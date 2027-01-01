@@ -18,7 +18,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-from server.config import ROOT, settings
+from server.config import ROOT, load_schema_config, settings
 from server.embeddings import embed_text
 from server.rules import Decision, EntryProposal, decide_entry, is_irs_url, normalize_text
 from server.store import (
@@ -161,10 +161,30 @@ def mark_gap(gap_id: int, status: str, reason: str = "") -> dict[str, Any]:
 
 
 @mcp.tool()
-def search_kb(query: str, top_k: int = 5) -> list[dict[str, Any]]:
+def list_collections() -> list[dict[str, str]]:
+    """List the collections configured in schema.yaml."""
+    return [
+        {"name": item.name, "description": item.description}
+        for item in load_schema_config()
+    ]
+
+
+@mcp.tool()
+def search_kb(
+    query: str, top_k: int = 5, collection: str | None = None
+) -> list[dict[str, Any]]:
     """Find the most similar live knowledge-base entries for a query."""
+    known = {item.name for item in load_schema_config()}
+    if collection is not None and collection not in known:
+        raise ValueError(
+            f"Collection {collection!r} is not in schema.yaml. "
+            f"Available: {', '.join(sorted(known))}."
+        )
     embedding = embed_text(query)
-    return [_record(entry) for entry in store.search_similar(embedding, top_k=top_k)]
+    return [
+        _record(entry)
+        for entry in store.search_similar(embedding, top_k=top_k, collection=collection)
+    ]
 
 
 @mcp.tool()
@@ -245,11 +265,13 @@ def submit_entry(
     score: float = 0.0,
     gap_id: int | None = None,
     notes: str | None = None,
+    collection: str | None = None,
 ) -> dict[str, Any]:
     """Apply section 6 rules and save the server's decision.
 
     Fetched page text is read only from the store (populated by fetch_irs_page);
-    the caller cannot supply page text directly.
+    the caller cannot supply page text directly. Duplicate checks search all
+    collections; a collection name is required by section 6 rule 5.
     """
     urls = [url.strip() for url in source_urls if isinstance(url, str) and url.strip()]
     fetched_pages = {
@@ -257,6 +279,7 @@ def submit_entry(
         for url in urls
         if (text := store.get_page(url)) is not None
     }
+    known_collections = [item.name for item in load_schema_config()]
     proposal = EntryProposal(
         content=content,
         source_urls=urls,
@@ -264,6 +287,8 @@ def submit_entry(
         score=score,
         fetched_pages=fetched_pages,
         best_similarity=None,
+        collection=collection,
+        known_collections=known_collections,
     )
 
     # Check source, numbers and evidence before spending an embedding call.
@@ -292,6 +317,8 @@ def submit_entry(
                 status=decision.status,
                 added_by="auto",
                 notes=_combined_notes(notes, decision),
+                reason=f"{decision.rule}: {decision.reason}",
+                collection=collection,
                 embedding=embedding,
             )
         )
