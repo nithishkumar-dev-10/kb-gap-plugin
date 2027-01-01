@@ -33,6 +33,8 @@ def proposal(**overrides) -> EntryProposal:
         score=0.92,
         fetched_pages={PAGE_URL: PAGE_TEXT},
         best_similarity=0.10,
+        collection="kb_entries",
+        known_collections=("kb_entries", "irs_1099_docs"),
     )
     defaults.update(overrides)
     return EntryProposal(**defaults)
@@ -247,7 +249,52 @@ def test_rule4_boundary_score_060_is_not_rejected():
     assert decision.rule == "score_needs_review"
 
 
-# --- Rule 5: duplicate -----------------------------------------------------
+# --- Rule 5: collection missing or not in schema.yaml ------------------------
+
+
+@pytest.mark.parametrize("collection", [None, "", "   "])
+def test_rule5_missing_collection_pending_before_duplicate_and_crucial(collection):
+    decision = decide_entry(
+        proposal(
+            collection=collection,
+            content="A $1,000 penalty applies.",
+            score=0.70,
+            best_similarity=0.99,
+        )
+    )
+    assert decision.status == "pending"
+    assert decision.rule == "collection_missing"
+
+
+@pytest.mark.parametrize("collection", ["unknown", "kb_entries; DROP TABLE x"])
+def test_rule5_unknown_collection_pending_before_duplicate_and_crucial(collection):
+    decision = decide_entry(
+        proposal(
+            collection=collection,
+            content="A $1,000 penalty applies.",
+            score=0.70,
+            best_similarity=0.99,
+        )
+    )
+    assert decision.status == "pending"
+    assert decision.rule == "collection_unknown"
+    assert "schema.yaml" in decision.reason
+
+
+@pytest.mark.parametrize("collection", ["kb_entries", "irs_1099_docs"])
+def test_rule5_valid_collection_passes_to_later_rules(collection):
+    decision = decide_entry(proposal(collection=collection))
+    assert decision.status == "live"
+    assert decision.rule == "auto_live"
+
+
+def test_rule5_missing_collection_does_not_beat_score_reject():
+    decision = decide_entry(proposal(collection=None, score=0.59, best_similarity=0.99))
+    assert decision.status == "rejected"
+    assert decision.rule == "score_too_low_reject"
+
+
+# --- Rule 6: duplicate -----------------------------------------------------
 
 
 @pytest.mark.parametrize("similarity", [0.90, 0.95, 1.00])
@@ -272,7 +319,7 @@ def test_rule5_boundary_08999_is_not_duplicate():
     assert decision.rule == "similar_conflict"
 
 
-# --- Rule 6: similar / possible conflict -----------------------------------
+# --- Rule 7: similar / possible conflict -----------------------------------
 
 
 @pytest.mark.parametrize("similarity", [0.75, 0.80, 0.8999])
@@ -296,7 +343,7 @@ def test_rule6_boundary_07499_is_not_conflict():
     assert decision.rule == "auto_live"
 
 
-# --- Rule 7: crucial details -----------------------------------------------
+# --- Rule 8: crucial details -----------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -317,7 +364,7 @@ def test_rule7_crucial_detail_pending_before_score_review(content, expected_cate
     assert expected_category in decision.reason
 
 
-# --- Rule 8: score < 0.85 --------------------------------------------------
+# --- Rule 9: score < 0.85 --------------------------------------------------
 
 
 @pytest.mark.parametrize("score", [0.60, 0.84])
@@ -327,7 +374,7 @@ def test_rule8_score_below_085_pending(score):
     assert decision.rule == "score_needs_review"
 
 
-# --- Rule 9: live ----------------------------------------------------------
+# --- Rule 10: live ---------------------------------------------------------
 
 
 @pytest.mark.parametrize("score", [0.85, 0.92, 1.00])
@@ -350,6 +397,7 @@ def test_first_match_wins_follows_exact_section_6_order():
         score=0.10,
         fetched_pages={},
         best_similarity=0.99,
+        collection=None,
     )
     assert decide_entry(current).rule == "source_not_irs"
 
@@ -366,6 +414,12 @@ def test_first_match_wins_follows_exact_section_6_order():
     assert decide_entry(current).rule == "score_too_low_reject"
 
     current = replace(current, score=0.70)
+    assert decide_entry(current).rule == "collection_missing"
+
+    current = replace(current, collection="not_in_schema")
+    assert decide_entry(current).rule == "collection_unknown"
+
+    current = replace(current, collection="kb_entries")
     assert decide_entry(current).rule == "duplicate"
 
     current = replace(current, best_similarity=0.80)

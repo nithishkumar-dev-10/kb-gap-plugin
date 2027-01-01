@@ -11,7 +11,13 @@ sys.path.insert(0, str(ROOT))
 
 from server.config import settings
 
-TABLES = ("run_log", "source_pages", "gap_questions", "kb_entries")
+TABLES = (
+    "kb_gap.run_log",
+    "kb_gap.source_pages",
+    "kb_gap.gap_questions",
+    "kb_gap.pending_entries",
+    "kb_entries",
+)
 
 
 def main() -> None:
@@ -22,6 +28,7 @@ def main() -> None:
         with conn.cursor() as cur:
             for table in TABLES:
                 cur.execute(f"DROP TABLE IF EXISTS {table};")
+            cur.execute("DROP SCHEMA IF EXISTS kb_gap;")
             cur.execute(schema)
 
     print(

@@ -1,0 +1,349 @@
+"""Integration tests for schema.yaml collections and kb_gap tables (sections 5.2, 5.4).
+
+Requires the local Postgres + pgvector container. Run the offline suite with
+`.venv/bin/pytest -m "not db"`.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+
+import psycopg
+import pytest
+from pgvector import Vector
+
+from server import check
+from server.adapters.postgres_pgvector import PostgresPgVectorStore, vector_dimension
+from server.config import settings
+from server.store import EntryInput
+
+
+def _drop_collection_tables(store: PostgresPgVectorStore, tables: list[str]) -> None:
+    with store._connect() as conn:
+        for table in tables:
+            conn.execute(f'DROP TABLE IF EXISTS "{table}"')
+
+
+@pytest.mark.db
+def test_renamed_knowledge_table_and_columns_via_schema_yaml_only(tmp_path):
+    table = "kb_renamed_docs_test"
+    dim = settings.embedding_dim
+    schema = tmp_path / "schema.yaml"
+    schema.write_text(
+        f"""
+collections:
+  - name: {table}
+    description: renamed knowledge table with different column names
+    search_sql: |
+      SELECT doc_id::text AS id, body_text AS content, origin_url AS source,
+             1 - (vec_emb <=> %(vector)s::vector) AS similarity
+      FROM "{table}"
+      WHERE status = 'published'
+      ORDER BY vec_emb <=> %(vector)s::vector
+      LIMIT %(limit)s
+    insert_sql: |
+      INSERT INTO "{table}" (body_text, origin_url, status, vec_emb)
+      VALUES (%(content)s, %(source)s, 'published', %(vector)s::vector)
+      RETURNING doc_id::text
+""",
+        encoding="utf-8",
+    )
+
+    store = PostgresPgVectorStore(schema_path=schema)
+    store.create_plugin_tables()
+    with store._connect() as conn:
+        conn.execute(f'DROP TABLE IF EXISTS "{table}"')
+        conn.execute(
+            f'CREATE TABLE "{table}" ('
+            "doc_id BIGSERIAL PRIMARY KEY, body_text TEXT NOT NULL, "
+            "origin_url TEXT, status TEXT NOT NULL DEFAULT 'published', "
+            f"vec_emb vector({dim}))"
+        )
+    vector = [0.25] * dim
+    try:
+        saved = store.save_entry(
+            EntryInput(
+                topic="Renamed table entry",
+                content="Renamed knowledge table works from schema.yaml only.",
+                source_urls=["https://www.irs.gov/forms-pubs/about-form-1099-nec"],
+                evidence=["Renamed knowledge table works from schema.yaml only."],
+                score=0.95,
+                status="live",
+                added_by="auto",
+                collection=table,
+                embedding=vector,
+            )
+        )
+        assert saved.status == "live"
+        assert saved.collection == table
+
+        matches = store.search_similar(vector, top_k=3, collection=table)
+        assert len(matches) == 1
+        assert matches[0].id == str(saved.id)
+        assert matches[0].content == saved.content
+        assert matches[0].collection == table
+        assert matches[0].similarity >= 0.999
+        assert matches[0].source_urls == ["https://www.irs.gov/forms-pubs/about-form-1099-nec"]
+
+        # search_sql's fixed status filter is respected.
+        with store._connect() as conn:
+            conn.execute(
+                f'INSERT INTO "{table}" (body_text, origin_url, status, vec_emb) '
+                "VALUES (%s, %s, %s, %s)",
+                ("Unpublished draft", "https://www.irs.gov/x", "draft", vector),
+            )
+        assert len(store.search_similar(vector, top_k=5, collection=table)) == 1
+
+        # Pending entries stay in kb_gap.pending_entries, never in knowledge tables.
+        store.save_entry(
+            EntryInput(
+                topic="Needs review",
+                content="Not approved yet.",
+                status="pending",
+                added_by="auto",
+                collection=table,
+                embedding=vector,
+            )
+        )
+        assert len(store.list_pending()) == 1
+        with store._connect() as conn:
+            count = conn.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0]
+        assert count == 2
+
+        # Approving inserts through insert_sql and updates the kb_gap row.
+        approved = store.review_entry(
+            store.list_pending()[0].id, status="live", added_by="human", embedding=vector
+        )
+        assert approved.status == "live"
+        assert len(store.search_similar(vector, top_k=5, collection=table)) == 2
+
+        # check --write-test verifies insert_sql + search_sql and rolls back.
+        assert len(store.write_test()) == 1
+        with store._connect() as conn:
+            count = conn.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0]
+        assert count == 3
+    finally:
+        _drop_collection_tables(store, [table])
+
+
+@pytest.mark.db
+def test_documents_and_chunks_collections_via_yaml_only(tmp_path):
+    dim = settings.embedding_dim
+    docs = "kb_docs_test"
+    chunks = "kb_chunks_test"
+    schema = tmp_path / "schema.yaml"
+    schema.write_text(
+        f"""
+collections:
+  - name: {docs}
+    description: whole documents
+    search_sql: |
+      SELECT id::text AS id, body AS content, source,
+             1 - (embedding <=> %(vector)s::vector) AS similarity
+      FROM "{docs}"
+      ORDER BY embedding <=> %(vector)s::vector
+      LIMIT %(limit)s
+    insert_sql: |
+      INSERT INTO "{docs}" (topic, body, source, embedding)
+      VALUES (%(topic)s, %(content)s, %(source)s, %(vector)s::vector)
+      RETURNING id::text
+  - name: {chunks}
+    description: 100%% verbatim document chunks
+    search_sql: |
+      SELECT id::text AS id, chunk AS content, source,
+             1 - (embedding <=> %(vector)s::vector) AS similarity
+      FROM "{chunks}"
+      ORDER BY embedding <=> %(vector)s::vector
+      LIMIT %(limit)s
+    insert_sql: |
+      INSERT INTO "{chunks}" (topic, chunk, source, embedding)
+      VALUES (%(topic)s, %(content)s, %(source)s, %(vector)s::vector)
+      RETURNING id::text
+""",
+        encoding="utf-8",
+    )
+    store = PostgresPgVectorStore(schema_path=schema)
+    store.create_plugin_tables()
+    with store._connect() as conn:
+        for table in (docs, chunks):
+            conn.execute(f'DROP TABLE IF EXISTS "{table}"')
+            conn.execute(
+                f'CREATE TABLE "{table}" ('
+                "id BIGSERIAL PRIMARY KEY, topic TEXT, body TEXT, chunk TEXT, "
+                f"source TEXT, embedding vector({dim}))"
+            )
+    vector = [0.1] * dim
+    try:
+        for name, content in ((docs, "Whole document"), (chunks, "Single chunk")):
+            saved = store.save_entry(
+                EntryInput(
+                    topic=name,
+                    content=content,
+                    source_urls=["https://www.irs.gov/forms-pubs/about-form-1099-k"],
+                    score=0.95,
+                    status="live",
+                    added_by="auto",
+                    collection=name,
+                    embedding=vector,
+                )
+            )
+            assert saved.status == "live"
+
+        all_matches = store.search_similar(vector, top_k=5)
+        assert {entry.collection for entry in all_matches} == {docs, chunks}
+        doc_matches = store.search_similar(vector, top_k=5, collection=docs)
+        assert [entry.content for entry in doc_matches] == ["Whole document"]
+        chunk_matches = store.search_similar(vector, top_k=5, collection=chunks)
+        assert [entry.content for entry in chunk_matches] == ["Single chunk"]
+
+        inspect = store.inspect_schema()
+        assert len(inspect["collections"]) == 2
+        assert all(not item["problems"] for item in inspect["collections"])
+        assert len(store.write_test()) == 2
+    finally:
+        _drop_collection_tables(store, [docs, chunks])
+
+
+# --- Offline checks for SQL execution contract -------------------------------
+
+
+@dataclass
+class _Column:
+    name: str
+
+
+class _Result:
+    def __init__(self, rows=None, columns=()):
+        self._rows = rows or []
+        self.description = tuple(_Column(name) for name in columns)
+
+    def fetchall(self):
+        return self._rows
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+
+class _FakeConnection:
+    def __init__(self, handler=None):
+        self.statements: list[tuple[str, dict | tuple | None]] = []
+        self.rolled_back = False
+        self.handler = handler
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    @contextmanager
+    def transaction(self):
+        try:
+            yield self
+        except psycopg.Rollback:
+            self.rolled_back = True
+
+    def execute(self, sql, params=None):
+        self.statements.append((sql, params))
+        if self.handler is not None:
+            return self.handler(sql, params)
+        return _Result()
+
+    def rollback(self):
+        self.rolled_back = True
+
+
+def _schema_file(tmp_path, *, broken_search: bool = False):
+    path = tmp_path / "schema.yaml"
+    search = (
+        "SELECT bad_column FROM docs LIMIT %(limit)s"
+        if broken_search
+        else "SELECT id::text AS id, content, source, 1 - (v <=> %(vector)s) AS similarity "
+        "FROM docs LIMIT %(limit)s"
+    )
+    path.write_text(
+        "collections:\n"
+        "  - name: docs\n"
+        "    description: documents\n"
+        f"    search_sql: {search!r}\n"
+        "    insert_sql: 'INSERT INTO docs (content, v) VALUES (%(content)s, %(vector)s) RETURNING id::text'\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_search_similar_uses_read_only_transaction_and_named_params(monkeypatch, tmp_path):
+    dim = settings.embedding_dim
+    conn = _FakeConnection(
+        lambda sql, params: _Result(
+            [("42", "Form 1099-NEC", "https://www.irs.gov/x", 0.91)],
+            ("id", "content", "source", "similarity"),
+        )
+        if "SELECT" in sql
+        else _Result()
+    )
+    store = PostgresPgVectorStore(schema_path=_schema_file(tmp_path))
+    monkeypatch.setattr(store, "_connect", lambda: conn)
+
+    matches = store.search_similar([0.1] * dim, top_k=3, collection="docs")
+    assert len(matches) == 1
+    assert matches[0].id == "42"
+    assert matches[0].collection == "docs"
+    assert matches[0].similarity == 0.91
+    assert conn.statements[0][0] == "SET TRANSACTION READ ONLY"
+    sql, params = conn.statements[1]
+    assert "%(vector)s" in sql and "%(limit)s" in sql
+    assert params == {"vector": Vector([0.1] * dim), "limit": 3}
+
+
+def test_write_test_executes_insert_and_search_then_rolls_back(monkeypatch, tmp_path):
+    conn = _FakeConnection(
+        lambda sql, params: _Result([("99",)], ("id",))
+        if "INSERT" in sql
+        else _Result([("99", "content", "source", 0.5)], ("id", "content", "source", "similarity"))
+    )
+    store = PostgresPgVectorStore(schema_path=_schema_file(tmp_path))
+    monkeypatch.setattr(store, "_connect", lambda: conn)
+
+    assert store.write_test() == [{"collection": "docs", "id": "99"}]
+    assert conn.rolled_back is True
+    assert any("INSERT" in sql for sql, _ in conn.statements)
+    assert any("SELECT" in sql for sql, _ in conn.statements)
+    assert all(not sql.startswith("SET TRANSACTION READ ONLY") for sql, _ in conn.statements)
+
+
+def test_check_reports_collection_name_on_broken_search_sql(monkeypatch, tmp_path):
+    schema = _schema_file(tmp_path, broken_search=True)
+    conn = _FakeConnection()
+
+    def handler(sql, params):
+        if "pg_extension" in sql:
+            return _Result([(True,)])
+        if "pg_attribute" in sql:
+            return _Result([(col, "text") for col in (
+                "id", "collection", "topic", "content", "source_urls", "evidence",
+                "tax_year", "status", "score", "added_by", "notes", "reason",
+                "embedding", "created_at",
+            )])
+        if "pg_class" in sql:
+            return _Result([(True,)])
+        return _Result()
+
+    conn.handler = handler
+    store = PostgresPgVectorStore(schema_path=schema)
+    monkeypatch.setattr(store, "_connect", lambda: conn)
+    monkeypatch.setattr(check, "get_store", lambda: store)
+    monkeypatch.setattr(check, "settings", type("S", (), {
+        "config_dir": tmp_path, "schema_path": schema,
+        "embedding_provider": "ollama", "embedding_dim": 768,
+    })())
+
+    problems = check.run_check()
+    assert any("collection 'docs'" in problem and "search_sql" in problem for problem in problems)
+    assert any("vector(768)" in problem for problem in problems)
+
+
+@pytest.mark.parametrize(("type_name", "expected"), [("vector(768)", 768), ("vector", None)])
+def test_vector_dimension_parsing(type_name, expected):
+    assert vector_dimension(type_name) == expected
