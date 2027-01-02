@@ -1,26 +1,18 @@
 # Copy to $KB_CONFIG_DIR/schema.yaml (default ~/.kb-gap-plugin/schema.yaml)
-# and write one block per data collection (sections 5.2, 14).
+# and write one block per collection (sections 5.2, 5.3, 14).
+# Only layout: flat is supported in Phase 3A; documents_chunks is Phase 3B.
 #
-# search_sql inputs: vector, limit. Returns: id, content, source, similarity
-# (cosine, 1 - (a <=> b), higher is closer).
-# insert_sql inputs (use any): topic, content, source, tax_year, score,
-# added_by, vector. Returns the new id as text.
-# Write a literal percent sign in SQL as %%.
+# columns maps the logical fields (id, text, vector, source) to physical names.
+# fixed_values are set on every insert and used as the search filter.
+# optional_columns maps extra physical columns to EntryInput fields.
+# database_url_env is the .env variable holding that collection's connection.
 
 collections:
-  - name: kb_entries            # mock example
+  - name: forms_1099
     description: US tax answers about 1099 forms
-    search_sql: |
-      SELECT id::text AS id, content, source_urls[1] AS source,
-             1 - (embedding <=> %(vector)s::vector) AS similarity
-      FROM kb_entries
-      WHERE status = 'live'
-      ORDER BY embedding <=> %(vector)s::vector
-      LIMIT %(limit)s
-    insert_sql: |
-      INSERT INTO kb_entries
-        (topic, content, source_urls, tax_year, status, score, added_by, embedding)
-      VALUES
-        (%(topic)s, %(content)s, ARRAY[%(source)s], %(tax_year)s, 'live',
-         %(score)s, %(added_by)s, %(vector)s::vector)
-      RETURNING id::text
+    database_url_env: DATABASE_URL
+    layout: flat
+    table: kb_entries
+    columns: {id: id, text: content, vector: embedding, source: source_urls}
+    fixed_values: {status: live}
+    optional_columns: {topic: topic, tax_year: tax_year, added_by: added_by}

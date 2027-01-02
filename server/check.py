@@ -1,8 +1,9 @@
 """Read-only configuration and database check (sections 5.2, 5.3, 14).
 
-Verifies DB connectivity, pgvector, every collection's search_sql (four
-returned fields and vector dimension vs EMBEDDING_DIM), and the plugin-owned
-kb_gap tables. Makes zero writes unless --write-test is passed (dev only).
+Verifies DB connectivity, pgvector, every collection's connection, table,
+columns, vector dimension vs EMBEDDING_DIM and any required column nothing
+fills, plus the plugin-owned kb_gap tables. Makes zero writes unless
+--write-test is passed (dev only).
 
 Run with: uv run python -m server.check
           uv run python -m server.check --write-test   # dev database only
@@ -55,11 +56,15 @@ def run_check() -> list[str]:
     expected_dim = info["expected_dim"]
     problems: list[str] = []
     if not info["vector_installed"]:
-        problems.append("pgvector extension is not installed in this database.")
+        problems.append("pgvector extension is not installed in the main database.")
 
     print(f"Collections ({len(info['collections'])}):")
     for collection in info["collections"]:
-        print(f"  - {collection['name']}: {collection['description']}")
+        print(
+            f"  - {collection['name']}: {collection['description']} "
+            f"[layout=flat, table={collection['table']}, "
+            f"env={collection['database_url_env']}]"
+        )
         problems.extend(collection["problems"])
 
     for name, table_info in info["plugin_tables"].items():
@@ -69,7 +74,7 @@ def run_check() -> list[str]:
 
 
 def run_write_test() -> list[str]:
-    """Dev database only: insert_sql / search_sql round-trip, then roll back."""
+    """Dev database only: insert/search round-trip per collection, rolled back."""
     print("WARNING: --write-test is for a dev database only (all writes roll back).")
     store = get_store()
     write_test = getattr(store, "write_test", None)

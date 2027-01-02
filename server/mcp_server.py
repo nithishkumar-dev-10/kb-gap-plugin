@@ -271,15 +271,23 @@ def submit_entry(
 
     Fetched page text is read only from the store (populated by fetch_irs_page);
     the caller cannot supply page text directly. Duplicate checks search all
-    collections; a collection name is required by section 6 rule 5.
+    collections; the named collection must exist in schema.yaml.
     """
+    known_collections = [item.name for item in load_schema_config()]
+    name = collection.strip() if isinstance(collection, str) else ""
+    if name not in known_collections:
+        raise ValueError(
+            f"Collection {collection!r} is not in schema.yaml. "
+            f"Available: {', '.join(known_collections)}."
+        )
+    collection = name
+
     urls = [url.strip() for url in source_urls if isinstance(url, str) and url.strip()]
     fetched_pages = {
         url: text
         for url in urls
         if (text := store.get_page(url)) is not None
     }
-    known_collections = [item.name for item in load_schema_config()]
     proposal = EntryProposal(
         content=content,
         source_urls=urls,
