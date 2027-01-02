@@ -1,17 +1,17 @@
-"""Settings and schema.yaml loading.
+"""Settings and structured schema.yaml loading (sections 5.2, 5.3).
 
 .env and schema.yaml live in KB_CONFIG_DIR (default ~/.kb-gap-plugin/), outside
-the plugin, so the same code works on every machine (section 5.3). Shell
-environment variables always win over .env. For local development this module
-also falls back to the repo's .env and schema.example.yaml when the config
-folder has none; no machine-specific path is hardcoded.
+the plugin, so the same code works on every machine. Shell environment
+variables always win over .env. For local development this module also falls
+back to the repo's .env and schema.example.yaml when the config folder has
+none; no machine-specific path is hardcoded.
 """
 
 from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +23,11 @@ DEFAULT_CONFIG_DIR = Path.home() / ".kb-gap-plugin"
 DEFAULT_STORAGE_ADAPTER = "postgres_pgvector"
 IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 VALID_PROVIDERS = ("openai", "ollama")
-REQUIRED_COLLECTION_KEYS = ("name", "description", "search_sql", "insert_sql")
+REQUIRED_COLLECTION_KEYS = ("name", "description", "layout", "table")
+REQUIRED_FLAT_COLUMNS = ("id", "text", "vector", "source")
+OPTIONAL_VALUE_FIELDS = (
+    "topic", "content", "source", "tax_year", "score", "added_by", "notes", "reason",
+)
 
 
 def validate_identifier(name: Any, label: str) -> str:
@@ -35,18 +39,32 @@ def validate_identifier(name: Any, label: str) -> str:
 
 @dataclass(frozen=True)
 class CollectionConfig:
-    """One collection from schema.yaml (section 5.2).
+    """One flat collection from schema.yaml (section 5.2).
 
-    search_sql takes named parameters ``vector`` and ``limit`` and returns
-    id, content, source, similarity. insert_sql takes any of ``topic``,
-    ``content``, ``source``, ``tax_year``, ``score``, ``added_by``, ``vector``
-    and returns the new id as text. Write a literal percent sign as ``%%``.
+    ``columns`` maps the logical fields id, text, vector and source to physical
+    column names. ``fixed_values`` are set on every insert and used as the
+    search filter. ``optional_columns`` maps extra physical columns to
+    EntryInput field names. The adapter builds all SQL from these fields.
     """
 
     name: str
     description: str
-    search_sql: str
-    insert_sql: str
+    layout: str
+    table: str
+    columns: dict[str, str]
+    fixed_values: dict[str, Any] = field(default_factory=dict)
+    optional_columns: dict[str, str] = field(default_factory=dict)
+    database_url_env: str = "DATABASE_URL"
+
+    def database_url(self) -> str:
+        """Resolve this collection's connection from its configured env var."""
+        url = os.getenv(self.database_url_env, "").strip()
+        if not url:
+            raise ValueError(
+                f"Collection {self.name!r}: {self.database_url_env} is not set "
+                "in .env (see section 5.2)."
+            )
+        return url
 
 
 @dataclass(frozen=True)
@@ -109,8 +127,14 @@ def load_settings() -> Settings:
     )
 
 
+def _parse_mapping(value: Any, label: str, field_name: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError(f"{label}: {field_name!r} must be a mapping.")
+    return value
+
+
 def load_schema_config(schema_path: Path | str | None = None) -> list[CollectionConfig]:
-    """Read and validate the collections list from schema.yaml (section 5.2)."""
+    """Read and validate the structured collections list from schema.yaml."""
     path = Path(schema_path) if schema_path is not None else settings.schema_path
     if not path.is_file():
         raise FileNotFoundError(
@@ -134,15 +158,88 @@ def load_schema_config(schema_path: Path | str | None = None) -> list[Collection
         name = item.get("name")
         if isinstance(name, str) and name.strip():
             label = f"{path}: collection {name.strip()!r}"
+        layout = item.get("layout")
+        layout = layout.strip() if isinstance(layout, str) else ""
+        if "documents" in item or "chunks" in item or layout == "documents_chunks":
+            raise ValueError(
+                f"{label}: layout 'documents_chunks' is Phase 3B and is not supported "
+                "yet; use 'flat'."
+            )
+        if layout and layout != "flat":
+            raise ValueError(
+                f"{label}: unsupported layout {layout!r}; only 'flat' is supported "
+                "in Phase 3A."
+            )
+
         for key in REQUIRED_COLLECTION_KEYS:
             value = item.get(key)
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{label}: missing or empty required field {key!r}.")
+        if "columns" not in item:
+            raise ValueError(f"{label}: missing or empty required field 'columns'.")
+
+        if "search_sql" in item or "insert_sql" in item:
+            raise ValueError(
+                f"{label}: 'search_sql' and 'insert_sql' are no longer used; "
+                "describe the table and columns instead (section 5.2)."
+            )
+
+        table = validate_identifier(item["table"].strip(), f"table in {label}")
+        raw_columns = _parse_mapping(item["columns"], label, "columns")
+        missing_columns = [key for key in REQUIRED_FLAT_COLUMNS if key not in raw_columns]
+        if missing_columns:
+            raise ValueError(
+                f"{label}: columns must define {', '.join(REQUIRED_FLAT_COLUMNS)}; "
+                f"missing {', '.join(missing_columns)}."
+            )
+        unknown_columns = [key for key in raw_columns if key not in REQUIRED_FLAT_COLUMNS]
+        if unknown_columns:
+            raise ValueError(
+                f"{label}: unknown logical column(s) {', '.join(map(str, unknown_columns))}; "
+                f"allowed: {', '.join(REQUIRED_FLAT_COLUMNS)}."
+            )
+        columns = {
+            key: validate_identifier(value, f"column {key!r} in {label}")
+            for key, value in raw_columns.items()
+        }
+        if len(set(columns.values())) != len(columns):
+            raise ValueError(f"{label}: mapped physical column names must be distinct.")
+
+        raw_fixed = _parse_mapping(item.get("fixed_values", {}), label, "fixed_values")
+        fixed_values: dict[str, Any] = {}
+        for key, value in raw_fixed.items():
+            column = validate_identifier(key, f"fixed_values column in {label}")
+            if value is None or isinstance(value, (dict, list)):
+                raise ValueError(
+                    f"{label}: fixed_values[{column!r}] must be a scalar value."
+                )
+            fixed_values[column] = value
+
+        raw_optional = _parse_mapping(item.get("optional_columns", {}), label, "optional_columns")
+        optional_columns: dict[str, str] = {}
+        for key, value in raw_optional.items():
+            column = validate_identifier(key, f"optional_columns column in {label}")
+            if not isinstance(value, str) or value.strip() not in OPTIONAL_VALUE_FIELDS:
+                raise ValueError(
+                    f"{label}: optional_columns[{column!r}] must name one of "
+                    f"{', '.join(OPTIONAL_VALUE_FIELDS)}."
+                )
+            optional_columns[column] = value.strip()
+
+        db_env = item.get("database_url_env", "DATABASE_URL")
+        if not isinstance(db_env, str) or not db_env.strip():
+            raise ValueError(f"{label}: 'database_url_env' must not be empty.")
+        database_url_env = validate_identifier(db_env.strip(), "database_url_env in " + label)
+
         collection = CollectionConfig(
             name=validate_identifier(name.strip(), f"collection name in {label}"),
             description=item["description"].strip(),
-            search_sql=item["search_sql"].strip(),
-            insert_sql=item["insert_sql"].strip(),
+            layout=layout,
+            table=table,
+            columns=columns,
+            fixed_values=fixed_values,
+            optional_columns=optional_columns,
+            database_url_env=database_url_env,
         )
         if collection.name in seen:
             raise ValueError(f"{label}: duplicate collection name {collection.name!r}.")

@@ -183,7 +183,7 @@ def add_live_entry(store: FakeStore) -> KBEntry:
             score=0.95,
             status="live",
             added_by="seed",
-            collection="kb_entries",
+            collection="forms_1099",
             embedding=[0.1] * settings.embedding_dim,
         )
     )
@@ -199,7 +199,7 @@ def base_submission(**overrides):
         score=0.92,
         gap_id=None,
         notes="from demo batch",
-        collection="kb_entries",
+        collection="forms_1099",
     )
     kwargs.update(overrides)
     return kwargs
@@ -451,7 +451,7 @@ def test_load_gaps_and_list_open_gaps(fake_store, tmp_path):
 
 def test_list_collections_reports_schema_yaml(fake_store):
     collections = mcp_server.list_collections()
-    assert [item["name"] for item in collections] == ["kb_entries"]
+    assert [item["name"] for item in collections] == ["forms_1099"]
     assert all(item["description"] for item in collections)
 
 
@@ -470,62 +470,44 @@ def test_search_kb_selects_collection_and_rejects_unknown(fake_store, monkeypatc
     schema = tmp_path / "schema.yaml"
     schema.write_text(
         "collections:\n"
-        "  - name: kb_entries\n    description: mock answers\n"
-        "    search_sql: SELECT 1\n    insert_sql: SELECT 1\n"
-        "  - name: irs_chunks\n    description: 100%% verbatim chunks\n"
-        "    search_sql: SELECT 1\n    insert_sql: SELECT 1\n",
+        "  - name: forms_1099\n    description: mock answers\n"
+        "    layout: flat\n    table: kb_entries\n"
+        "    columns: {id: id, text: content, vector: embedding, source: source_urls}\n"
+        "  - name: irs_chunks\n    description: 100% verbatim chunks\n"
+        "    layout: flat\n    table: irs_chunks\n"
+        "    columns: {id: id, text: chunk, vector: embedding, source: url}\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(mcp_server, "load_schema_config", lambda: load_schema_config(schema))
     add_live_entry(fake_store)
-    assert len(mcp_server.search_kb("1099-NEC", collection="kb_entries")) == 1
+    assert len(mcp_server.search_kb("1099-NEC", collection="forms_1099")) == 1
     assert mcp_server.search_kb("1099-NEC", collection="irs_chunks") == []
     with pytest.raises(ValueError, match="not in schema.yaml"):
         mcp_server.search_kb("1099-NEC", collection="unknown_collection; DROP TABLE x")
 
 
-@pytest.mark.parametrize(
-    ("collection", "expected_status", "expected_rule"),
-    [
-        (None, "pending", "collection_missing"),
-        ("   ", "pending", "collection_missing"),
-        ("unknown_collection", "pending", "collection_unknown"),
-    ],
-)
-def test_submit_entry_applies_collection_rule(fake_store, collection, expected_status, expected_rule):
-    result = mcp_server.submit_entry(**base_submission(collection=collection))
-    assert result["status"] == expected_status
-    assert result["rule"] == expected_rule
-    assert len(fake_store.entries) == 1
-    assert fake_store.entries[0].collection == collection
+@pytest.mark.parametrize("collection", [None, "   ", "unknown_collection", "forms_1099; DROP TABLE x"])
+def test_submit_entry_refuses_unknown_collection(fake_store, collection):
+    with pytest.raises(ValueError, match="not in schema.yaml"):
+        mcp_server.submit_entry(**base_submission(collection=collection))
+    assert fake_store.entries == []
+    assert fake_store.steps == []
 
 
-def test_documents_and_chunks_collections_via_yaml_only(fake_store, monkeypatch, tmp_path):
+def test_two_collections_via_yaml_only(fake_store, monkeypatch, tmp_path):
     schema = tmp_path / "schema.yaml"
-    sql = (
-        "SELECT id::text AS id, content, source, "
-        "1 - (embedding <=> %(vector)s::vector) AS similarity "
-        "FROM {table} LIMIT %(limit)s"
-    )
-    insert = (
-        "INSERT INTO {table} (topic, content, source, embedding) "
-        "VALUES (%(topic)s, %(content)s, %(source)s, %(vector)s::vector) "
-        "RETURNING id::text"
-    )
     schema.write_text(
-        "\n".join(
-            [
-                "collections:",
-                "  - name: irs_documents",
-                "    description: whole IRS documents",
-                f"    search_sql: {sql.format(table='irs_documents')!r}",
-                f"    insert_sql: {insert.format(table='irs_documents')!r}",
-                "  - name: irs_chunks",
-                "    description: 100%% verbatim IRS chunks",
-                f"    search_sql: {sql.format(table='irs_chunks')!r}",
-                f"    insert_sql: {insert.format(table='irs_chunks')!r}",
-            ]
-        ),
+        "collections:\n"
+        "  - name: irs_documents\n"
+        "    description: whole IRS documents\n"
+        "    layout: flat\n"
+        "    table: irs_documents\n"
+        "    columns: {id: id, text: content, vector: embedding, source: source}\n"
+        "  - name: irs_chunks\n"
+        "    description: 100% verbatim IRS chunks\n"
+        "    layout: flat\n"
+        "    table: irs_chunks\n"
+        "    columns: {id: id, text: chunk, vector: embedding, source: url}\n",
         encoding="utf-8",
     )
     from server.config import load_schema_config

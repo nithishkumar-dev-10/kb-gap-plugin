@@ -1,9 +1,11 @@
 """Postgres + pgvector KnowledgeStore adapter (sections 5.1, 5.2, 5.4).
 
-All SQL for collections lives in schema.yaml (name, description, search_sql,
-insert_sql); plugin-owned tables live in the kb_gap schema. No model calls and
-no decision rules here: embeddings are created outside the adapter and passed
-in. Searches run in read-only transactions and all values are named parameters.
+Collection SQL is built from the structured fields in schema.yaml (name,
+description, layout, table, columns, fixed_values, optional_columns,
+database_url_env); plugin-owned tables live in the kb_gap schema. No model
+calls and no decision rules here: embeddings are created outside the adapter
+and passed in. Searches run in read-only transactions, names are quoted and
+all values are parameters.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from server.store import EntryInput, GapInput, GapQuestion, KBEntry, RunStep
 
 PLUGIN_SCHEMA = "kb_gap"
 PLUGIN_TABLES = ("pending_entries", "gap_questions", "source_pages", "run_log")
+PUBLIC_SCHEMA = "public"
 
 PLUGIN_REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
     "pending_entries": (
@@ -42,7 +45,6 @@ PLUGIN_REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
 }
 
 SEARCH_RESULT_COLUMNS = ("id", "content", "source", "similarity")
-INSERT_PARAM_KEYS = ("topic", "content", "source", "tax_year", "score", "added_by", "vector")
 
 _PENDING_COLUMNS = (
     "id, collection, topic, content, source_urls, evidence, tax_year, "
@@ -122,6 +124,110 @@ def _step_row(row: tuple[Any, ...]) -> RunStep:
         detail=row[5],
         created_at=_iso(row[6]),
     )
+
+
+def _fixed_where(collection: CollectionConfig) -> tuple[str, dict[str, Any]]:
+    clauses: list[str] = []
+    params: dict[str, Any] = {}
+    for index, (column, value) in enumerate(collection.fixed_values.items()):
+        key = f"fixed_{index}"
+        clauses.append(f"{q(column)} = %({key})s")
+        params[key] = value
+    return ("WHERE " + " AND ".join(clauses) if clauses else ""), params
+
+
+def build_search_sql(collection: CollectionConfig) -> tuple[str, dict[str, Any]]:
+    """Build the read-only similarity query for one flat collection."""
+    c = collection.columns
+    where, params = _fixed_where(collection)
+    vector_expr = f"{q(c['vector'])} <=> %(vector)s::vector"
+    sql = (
+        f"SELECT {q(c['id'])}::text AS id, {q(c['text'])} AS content, "
+        f"{q(c['source'])} AS source, 1 - ({vector_expr}) AS similarity\n"
+        f"FROM {q(collection.table)}\n"
+        f"{where}\n"
+        f"ORDER BY {vector_expr}\n"
+        "LIMIT %(limit)s"
+    )
+    return "\n".join(line for line in sql.splitlines() if line), params
+
+
+def build_insert_sql(
+    collection: CollectionConfig, *, source_is_array: bool = False
+) -> tuple[str, dict[str, Any], dict[str, str]]:
+    """Build the insert statement, its fixed parameters and dynamic roles.
+
+    Returns ``(sql, params, roles)`` where ``params`` holds every placeholder
+    (fixed values filled in, dynamic ones as None) and ``roles`` maps dynamic
+    placeholder names to ``content``, ``source``, ``vector`` or
+    ``optional:<EntryInput field>``. ``source_is_array`` selects array binding
+    for TEXT[] source columns; it only affects parameter values, not identifiers.
+    """
+    c = collection.columns
+    columns: list[str] = []
+    placeholders: list[str] = []
+    params: dict[str, Any] = {}
+    roles: dict[str, str] = {}
+    used: set[str] = set()
+
+    def add(column: str, param: str, value: Any = None, role: str | None = None) -> None:
+        if column in used:
+            return
+        used.add(column)
+        columns.append(q(column))
+        placeholders.append(f"%({param})s")
+        params[param] = value
+        if role is not None:
+            roles[param] = role
+
+    for index, (column, value) in enumerate(collection.fixed_values.items()):
+        add(column, f"fixed_{index}", value)
+    add(c["text"], "content", role="content")
+    add(c["source"], "source", role="source_array" if source_is_array else "source")
+    add(c["vector"], "vector", role="vector")
+    for index, (column, field) in enumerate(collection.optional_columns.items()):
+        add(column, f"opt_{index}", role=f"optional:{field}")
+
+    sql = (
+        f"INSERT INTO {q(collection.table)} ({', '.join(columns)})\n"
+        f"VALUES ({', '.join(placeholders)})\n"
+        f"RETURNING {q(c['id'])}::text"
+    )
+    return sql, params, roles
+
+
+def insert_params(
+    params: dict[str, Any], roles: dict[str, str], entry: EntryInput
+) -> dict[str, Any]:
+    """Fill dynamic bound values matching build_insert_sql."""
+    sources = list(entry.source_urls)
+    fields: dict[str, Any] = {
+        "topic": entry.topic,
+        "content": entry.content,
+        "source": sources if any(role == "source_array" for role in roles.values())
+        else (sources[0] if sources else None),
+        "tax_year": entry.tax_year,
+        "score": entry.score,
+        "added_by": entry.added_by or "auto",
+        "notes": entry.notes,
+        "reason": entry.reason,
+        "status": entry.status,
+    }
+    bound = dict(params)
+    for placeholder, role in roles.items():
+        if role == "vector":
+            if entry.embedding is None:
+                raise ValueError("A live knowledge entry requires an embedding.")
+            bound[placeholder] = (
+                entry.embedding
+                if isinstance(entry.embedding, Vector)
+                else Vector(list(entry.embedding))
+            )
+        elif role == "source_array":
+            bound[placeholder] = fields["source"]
+        else:
+            bound[placeholder] = fields.get(role.split(":", 1)[1] if role.startswith("optional:") else role)
+    return bound
 
 
 def plugin_table_statements(embedding_dim: int) -> list[str]:
@@ -212,14 +318,15 @@ class PostgresPgVectorStore:
             item.name: item for item in load_schema_config(self.schema_path)
         }
 
-    def _connect(self) -> psycopg.Connection:
-        conn = psycopg.connect(self.database_url)
+    def _connect(self, collection: CollectionConfig | None = None) -> psycopg.Connection:
+        url = self.database_url if collection is None else collection.database_url()
+        conn = psycopg.connect(url)
         register_vector(conn)
         return conn
 
     @contextmanager
-    def _readonly(self) -> Iterator[psycopg.Connection]:
-        with self._connect() as conn:
+    def _readonly(self, collection: CollectionConfig | None = None) -> Iterator[psycopg.Connection]:
+        with self._connect(collection) as conn:
             with conn.transaction():
                 conn.execute("SET TRANSACTION READ ONLY")
                 yield conn
@@ -249,7 +356,9 @@ class PostgresPgVectorStore:
                 conn.execute(statement)
         return [f"{PLUGIN_SCHEMA}.{name}" for name in PLUGIN_TABLES]
 
-    def _table_info(self, conn: psycopg.Connection, schema: str, name: str) -> dict[str, Any]:
+    def _table_info(
+        self, conn: psycopg.Connection, schema: str, name: str
+    ) -> dict[str, Any]:
         exists = bool(
             conn.execute(
                 """
@@ -280,8 +389,34 @@ class PostgresPgVectorStore:
             columns = {str(row[0]): str(row[1]) for row in rows}
         return {"name": f"{schema}.{name}", "exists": exists, "columns": columns}
 
+    def _unfilled_columns(
+        self, conn: psycopg.Connection, schema: str, name: str, filled: set[str]
+    ) -> list[str]:
+        """NOT NULL columns with no default that schema.yaml never fills."""
+        rows = conn.execute(
+            """
+            SELECT a.attname
+            FROM pg_attribute a
+            JOIN pg_class c ON c.oid = a.attrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = %s
+              AND c.relname = %s
+              AND a.attnum > 0
+              AND NOT a.attisdropped
+              AND a.attnotnull
+              AND NOT a.atthasdef
+            """,
+            (schema, name),
+        ).fetchall()
+        return [str(row[0]) for row in rows if str(row[0]) not in filled]
+
+    def _source_is_array(self, conn: psycopg.Connection, collection: CollectionConfig) -> bool:
+        info = self._table_info(conn, PUBLIC_SCHEMA, collection.table)
+        column_type = info["columns"].get(collection.columns["source"], "")
+        return column_type.strip().endswith("[]")
+
     def inspect_schema(self) -> dict[str, Any]:
-        """Read-only check: connection, every search_sql, columns and vector dim."""
+        """Read-only check of every collection and the plugin-owned tables."""
         zero = Vector([0.0] * self.embedding_dim)
         with self._readonly() as conn:
             vector_installed = bool(
@@ -289,30 +424,6 @@ class PostgresPgVectorStore:
                     "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')"
                 ).fetchone()[0]
             )
-            collections: list[dict[str, Any]] = []
-            for collection in self.collections.values():
-                info: dict[str, Any] = {
-                    "name": collection.name,
-                    "description": collection.description,
-                    "problems": [],
-                }
-                try:
-                    cur = conn.execute(
-                        collection.search_sql, {"vector": zero, "limit": 1}
-                    )
-                    columns = tuple(desc.name for desc in (cur.description or ()))
-                    cur.fetchall()
-                    if columns[: len(SEARCH_RESULT_COLUMNS)] != SEARCH_RESULT_COLUMNS:
-                        info["problems"].append(
-                            f"collection {collection.name!r}: search_sql must return "
-                            f"{', '.join(SEARCH_RESULT_COLUMNS)}; got {', '.join(columns) or 'no columns'}."
-                        )
-                except Exception as exc:
-                    info["problems"].append(
-                        f"collection {collection.name!r}: search_sql failed: {exc}"
-                    )
-                collections.append(info)
-
             plugin_tables: dict[str, Any] = {}
             for name in PLUGIN_TABLES:
                 info = self._table_info(conn, PLUGIN_SCHEMA, name)
@@ -320,52 +431,132 @@ class PostgresPgVectorStore:
                 info["vector_columns"] = ["embedding"] if name == "pending_entries" else []
                 plugin_tables[name] = info
 
-            return {
-                "vector_installed": vector_installed,
-                "expected_dim": self.embedding_dim,
-                "schema_file": str(self.schema_path),
-                "collections": collections,
-                "plugin_tables": plugin_tables,
+        collections: list[dict[str, Any]] = []
+        for collection in self.collections.values():
+            info: dict[str, Any] = {
+                "name": collection.name,
+                "description": collection.description,
+                "table": collection.table,
+                "database_url_env": collection.database_url_env,
+                "problems": [],
             }
+            try:
+                with self._readonly(collection) as conn:
+                    if not bool(
+                        conn.execute(
+                            "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')"
+                        ).fetchone()[0]
+                    ):
+                        info["problems"].append(
+                            f"collection {collection.name!r}: pgvector extension is not installed."
+                        )
+                    table_info = self._table_info(conn, PUBLIC_SCHEMA, collection.table)
+                    info["table_exists"] = table_info["exists"]
+                    if not table_info["exists"]:
+                        info["problems"].append(
+                            f"collection {collection.name!r}: table "
+                            f"{collection.table!r} does not exist."
+                        )
+                    else:
+                        columns = table_info["columns"]
+                        mapped = (
+                            list(collection.columns.values())
+                            + list(collection.fixed_values)
+                            + list(collection.optional_columns)
+                        )
+                        missing = [
+                            column for column in dict.fromkeys(mapped) if column not in columns
+                        ]
+                        if missing:
+                            info["problems"].append(
+                                f"collection {collection.name!r}: missing column(s): "
+                                f"{', '.join(missing)}."
+                            )
+                        unfilled = self._unfilled_columns(
+                            conn, PUBLIC_SCHEMA, collection.table, set(mapped)
+                        )
+                        if unfilled:
+                            info["problems"].append(
+                                f"collection {collection.name!r}: required column(s) "
+                                f"with no default and no mapping: {', '.join(unfilled)}."
+                            )
+                        vector_column = collection.columns["vector"]
+                        if vector_column in columns:
+                            actual_dim = vector_dimension(columns[vector_column])
+                            if actual_dim != self.embedding_dim:
+                                info["problems"].append(
+                                    f"collection {collection.name!r}.{vector_column}: "
+                                    f"expected vector({self.embedding_dim}) "
+                                    f"(EMBEDDING_DIM), found {columns[vector_column]!r}."
+                                )
+
+                    sql, params = build_search_sql(collection)
+                    cur = conn.execute(sql, {**params, "vector": zero, "limit": 1})
+                    result_columns = tuple(desc.name for desc in (cur.description or ()))
+                    cur.fetchall()
+                    if result_columns != SEARCH_RESULT_COLUMNS:
+                        info["problems"].append(
+                            f"collection {collection.name!r}: search must return "
+                            f"{', '.join(SEARCH_RESULT_COLUMNS)}; "
+                            f"got {', '.join(result_columns) or 'no columns'}."
+                        )
+            except Exception as exc:
+                info["problems"].append(
+                    f"collection {collection.name!r}: connection/check failed: {exc}"
+                )
+            collections.append(info)
+
+        return {
+            "vector_installed": vector_installed,
+            "expected_dim": self.embedding_dim,
+            "schema_file": str(self.schema_path),
+            "collections": collections,
+            "plugin_tables": plugin_tables,
+        }
 
     def write_test(self) -> list[dict[str, Any]]:
-        """Run every insert_sql and confirm search_sql finds the row, then roll back.
-
-        Dev database only. Nothing is committed.
-        """
+        """Run every collection's insert and search, then roll back (dev only)."""
         vector = Vector([0.0] * self.embedding_dim)
         results: list[dict[str, Any]] = []
-        with self._connect() as conn:
-            with conn.transaction():
-                for collection in self.collections.values():
-                    params = {
-                        "topic": "KB GAP WRITE TEST (rolled back)",
-                        "content": "KB GAP WRITE TEST (rolled back)",
-                        "source": "https://www.irs.gov/forms-pubs/about-form-1099-nec",
-                        "tax_year": None,
-                        "score": 0.95,
-                        "added_by": "auto",
-                        "vector": vector,
-                    }
-                    row = conn.execute(collection.insert_sql, params).fetchone()
+        for collection in self.collections.values():
+            with self._connect(collection) as conn:
+                with conn.transaction():
+                    entry = EntryInput(
+                        topic="KB GAP WRITE TEST (rolled back)",
+                        content="KB GAP WRITE TEST (rolled back)",
+                        source_urls=["https://www.irs.gov/forms-pubs/about-form-1099-nec"],
+                        score=0.95,
+                        status="live",
+                        added_by="auto",
+                        collection=collection.name,
+                        embedding=vector,
+                    )
+                    source_is_array = self._source_is_array(conn, collection)
+                    insert_sql, params, roles = build_insert_sql(
+                        collection, source_is_array=source_is_array
+                    )
+                    row = conn.execute(
+                        insert_sql, insert_params(params, roles, entry)
+                    ).fetchone()
                     if row is None:
                         raise ValueError(
-                            f"collection {collection.name!r}: insert_sql returned no id."
+                            f"Collection {collection.name!r}: insert returned no id."
                         )
                     new_id = str(row[0])
+                    search_sql, search_params = build_search_sql(collection)
                     found = conn.execute(
-                        collection.search_sql, {"vector": vector, "limit": 10}
+                        search_sql, {**search_params, "vector": vector, "limit": 10}
                     ).fetchall()
                     ids = [str(item[0]) for item in found]
                     if new_id not in ids:
                         raise ValueError(
-                            f"collection {collection.name!r}: search_sql did not find "
+                            f"Collection {collection.name!r}: search did not find "
                             f"the inserted id {new_id!r}."
                         )
                     results.append({"collection": collection.name, "id": new_id})
-                # psycopg3 forbids explicit rollback() inside a Transaction
-                # context; Rollback tells it to roll back cleanly.
-                raise psycopg.Rollback()
+                    # psycopg3 forbids explicit rollback() inside a Transaction
+                    # context; Rollback tells it to roll back cleanly.
+                    raise psycopg.Rollback()
         return results
 
     def search_similar(
@@ -383,50 +574,56 @@ class PostgresPgVectorStore:
             else list(self.collections.values())
         )
         matches: list[KBEntry] = []
-        with self._readonly() as conn:
-            for item in selected:
+        for item in selected:
+            sql, params = build_search_sql(item)
+            with self._readonly(item) as conn:
                 try:
                     rows = conn.execute(
-                        item.search_sql, {"vector": vector, "limit": int(top_k)}
+                        sql, {**params, "vector": vector, "limit": int(top_k)}
                     ).fetchall()
                 except Exception as exc:
-                    raise ValueError(f"Collection {item.name!r}: search_sql failed: {exc}") from exc
-                # search_sql returns id, content, source, similarity.
-                for row in rows:
-                    similarity = float(row[3])
-                    if similarity < min_similarity:
-                        continue
-                    matches.append(
-                        KBEntry(
-                            id=str(row[0]),
-                            topic="",
-                            content=str(row[1]),
-                            source_urls=_sources(row[2]),
-                            status="live",
-                            collection=item.name,
-                            similarity=similarity,
-                        )
+                    raise ValueError(f"Collection {item.name!r}: search failed: {exc}") from exc
+            for row in rows:
+                similarity = float(row[3])
+                if similarity < min_similarity:
+                    continue
+                matches.append(
+                    KBEntry(
+                        id=str(row[0]),
+                        topic="",
+                        content=str(row[1]),
+                        source_urls=_sources(row[2]),
+                        status="live",
+                        collection=item.name,
+                        similarity=similarity,
                     )
+                )
         matches.sort(key=lambda entry: entry.similarity or 0.0, reverse=True)
         return matches[:top_k]
 
-    def _knowledge_insert(self, conn: psycopg.Connection, entry: EntryInput) -> str:
+    def _knowledge_insert(
+        self, conn: psycopg.Connection | None, entry: EntryInput
+    ) -> str:
         if entry.embedding is None:
             raise ValueError("A live knowledge entry requires an embedding.")
         collection = self._collection(entry.collection)
-        params = {
-            "topic": entry.topic,
-            "content": entry.content,
-            "source": entry.source_urls[0] if entry.source_urls else None,
-            "tax_year": entry.tax_year,
-            "score": entry.score,
-            "added_by": entry.added_by or "auto",
-            "vector": Vector(list(entry.embedding)),
-        }
-        row = conn.execute(collection.insert_sql, params).fetchone()
-        if row is None:
-            raise ValueError(f"Collection {collection.name!r}: insert_sql returned no id.")
-        return str(row[0])
+        own_conn = conn is None
+        if own_conn:
+            conn = self._connect(collection)
+        try:
+            source_is_array = self._source_is_array(conn, collection)
+            insert_sql, params, roles = build_insert_sql(
+                collection, source_is_array=source_is_array
+            )
+            row = conn.execute(
+                insert_sql, insert_params(params, roles, entry)
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Collection {collection.name!r}: insert returned no id.")
+            return str(row[0])
+        finally:
+            if own_conn:
+                conn.close()
 
     # --- KnowledgeStore operations -----------------------------------------
 
@@ -487,6 +684,8 @@ class PostgresPgVectorStore:
         return row[0] if row is not None else None
 
     def save_entry(self, entry: EntryInput) -> KBEntry:
+        # Unknown collection names are refused here as well as in the MCP tool.
+        target = self._collection(entry.collection)
         with self._connect() as conn:
             row = conn.execute(
                 f"""
@@ -497,7 +696,7 @@ class PostgresPgVectorStore:
                 RETURNING {_PENDING_COLUMNS}
                 """,
                 (
-                    entry.collection or "",
+                    target.name,
                     entry.topic,
                     entry.content,
                     list(entry.source_urls),
@@ -513,8 +712,8 @@ class PostgresPgVectorStore:
             ).fetchone()
             saved = _entry_row(row)
             if entry.status == "live":
-                # §5.2: insert_sql returns the live id as text, matching search_sql.
-                saved = replace(saved, id=self._knowledge_insert(conn, entry))
+                shared_conn = conn if target.database_url() == self.database_url else None
+                saved = replace(saved, id=self._knowledge_insert(shared_conn, entry))
             return saved
 
     def list_pending(self, limit: int = 20) -> list[KBEntry]:
@@ -560,6 +759,7 @@ class PostgresPgVectorStore:
                 values,
             ).fetchone()
             if status == "live":
+                target = self._collection(current[1] or None)
                 effective_embedding = embedding if embedding is not None else current[2]
                 entry = EntryInput(
                     topic=row[2],
@@ -572,10 +772,11 @@ class PostgresPgVectorStore:
                     added_by=row[9],
                     notes=row[10],
                     reason=row[11],
-                    collection=row[1] or None,
+                    collection=target.name,
                     embedding=effective_embedding,
                 )
-                self._knowledge_insert(conn, entry)
+                shared_conn = conn if target.database_url() == self.database_url else None
+                self._knowledge_insert(shared_conn, entry)
         return _entry_row(row)
 
     def log_step(

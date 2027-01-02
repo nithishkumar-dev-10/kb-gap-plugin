@@ -1,4 +1,4 @@
-"""Tests for KB_CONFIG_DIR loading and schema.yaml collections (sections 5.2, 14)."""
+"""Tests for KB_CONFIG_DIR loading and structured schema.yaml (sections 5.2, 14)."""
 
 from __future__ import annotations
 
@@ -16,13 +16,18 @@ def test_default_schema_example_is_valid():
     assert len(collections) == 1
     collection = collections[0]
     assert isinstance(collection, CollectionConfig)
-    assert collection.name == "kb_entries"
+    assert collection.name == "forms_1099"
     assert collection.description
-    assert "%(vector)s" in collection.search_sql
-    assert "%(limit)s" in collection.search_sql
-    assert "similarity" in collection.search_sql
-    assert "%(topic)s" in collection.insert_sql
-    assert "%(vector)s" in collection.insert_sql
+    assert collection.layout == "flat"
+    assert collection.table == "kb_entries"
+    assert collection.columns == {
+        "id": "id", "text": "content", "vector": "embedding", "source": "source_urls",
+    }
+    assert collection.fixed_values == {"status": "live"}
+    assert collection.optional_columns == {
+        "topic": "topic", "tax_year": "tax_year", "added_by": "added_by",
+    }
+    assert collection.database_url_env == "DATABASE_URL"
 
 
 def test_renamed_table_and_columns_via_yaml_only(tmp_path):
@@ -32,58 +37,71 @@ def test_renamed_table_and_columns_via_yaml_only(tmp_path):
 collections:
   - name: tax_docs
     description: renamed knowledge table with different column names
-    search_sql: |
-      SELECT doc_id::text AS id, body AS content, origin AS source,
-             1 - (vec <=> %(vector)s::vector) AS similarity
-      FROM tax_docs
-      WHERE status = 'published'
-      ORDER BY vec <=> %(vector)s::vector
-      LIMIT %(limit)s
-    insert_sql: |
-      INSERT INTO tax_docs (doc_id, body, origin, vec)
-      VALUES (%(topic)s, %(content)s, %(source)s, %(vector)s::vector)
-      RETURNING doc_id::text
+    database_url_env: DATABASE_URL
+    layout: flat
+    table: renamed_tax_docs
+    columns: {id: doc_id, text: body, vector: vec, source: origin}
+    fixed_values: {status: published}
+    optional_columns: {title: topic, author: added_by}
 """,
         encoding="utf-8",
     )
     collection = load_schema_config(path)[0]
     assert collection.name == "tax_docs"
-    assert "FROM tax_docs" in collection.search_sql
-    assert "body AS content" in collection.search_sql
-    assert "RETURNING doc_id::text" in collection.insert_sql
+    assert collection.table == "renamed_tax_docs"
+    assert collection.columns == {
+        "id": "doc_id", "text": "body", "vector": "vec", "source": "origin",
+    }
+    assert collection.fixed_values == {"status": "published"}
+    assert collection.optional_columns == {"title": "topic", "author": "added_by"}
+    assert collection.database_url()  # DATABASE_URL is configured locally
 
 
-def test_documents_and_chunks_collections_via_yaml_only(tmp_path):
+def test_two_flat_collections_via_yaml_only(tmp_path):
     path = tmp_path / "schema.yaml"
     path.write_text(
         """
 collections:
   - name: irs_documents
     description: whole IRS form pages
-    search_sql: |
-      SELECT id::text AS id, content, source, 1 - (vector <=> %(vector)s::vector) AS similarity
-      FROM irs_documents ORDER BY vector <=> %(vector)s::vector LIMIT %(limit)s
-    insert_sql: |
-      INSERT INTO irs_documents (topic, content, source, vector)
-      VALUES (%(topic)s, %(content)s, %(source)s, %(vector)s::vector)
-      RETURNING id::text
+    layout: flat
+    table: irs_documents
+    columns: {id: id, text: content, vector: embedding, source: source}
+    fixed_values: {status: live}
   - name: irs_chunks
-    description: 100%% verbatim chunks of IRS pages
-    search_sql: |
-      SELECT id::text AS id, chunk AS content, source,
-             1 - (embedding <=> %(vector)s::vector) AS similarity
-      FROM irs_chunks ORDER BY embedding <=> %(vector)s::vector LIMIT %(limit)s
-    insert_sql: |
-      INSERT INTO irs_chunks (topic, chunk, source, embedding)
-      VALUES (%(topic)s, %(content)s, %(source)s, %(vector)s::vector)
-      RETURNING id::text
+    description: 100% verbatim chunks of IRS pages
+    layout: flat
+    table: irs_chunks
+    columns: {id: id, text: chunk, vector: body_vec, source: url}
 """,
         encoding="utf-8",
     )
     collections = load_schema_config(path)
     assert [item.name for item in collections] == ["irs_documents", "irs_chunks"]
-    assert "100%%" in collections[1].description
-    assert "chunk AS content" in collections[1].search_sql
+    assert collections[1].description == "100% verbatim chunks of IRS pages"
+    assert collections[1].columns["text"] == "chunk"
+    assert collections[1].fixed_values == {}
+
+
+def test_documents_chunks_layout_is_rejected_with_clear_error(tmp_path):
+    path = tmp_path / "schema.yaml"
+    path.write_text(
+        """
+collections:
+  - name: tax_guides
+    description: Longer IRS guidance
+    layout: documents_chunks
+    documents:
+      table: documents
+      columns: {id: id, source: url}
+    chunks:
+      table: chunks
+      columns: {id: id, document_id: doc_id, text: body, vector: body_vec}
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Phase 3B"):
+        load_schema_config(path)
 
 
 @pytest.mark.parametrize(
@@ -91,20 +109,73 @@ collections:
     [
         ("collections: []\n", "non-empty list"),
         (
-            "collections:\n  - name: kb_entries\n    description: ok\n    search_sql: SELECT 1\n",
-            "insert_sql",
+            "collections:\n  - name: kb_entries\n    description: ok\n"
+            "    table: kb_entries\n    columns: {id: id, text: content, vector: e, source: s}\n",
+            "'layout'",
         ),
         (
-            "collections:\n"
-            "  - name: kb_entries\n    description: a\n    search_sql: SELECT 1\n    insert_sql: SELECT 1\n"
-            "  - name: kb_entries\n    description: b\n    search_sql: SELECT 1\n    insert_sql: SELECT 1\n",
+            "collections:\n  - name: kb_entries\n    description: ok\n"
+            "    layout: flat\n    columns: {id: id, text: content, vector: e, source: s}\n",
+            "'table'",
+        ),
+        (
+            "collections:\n  - name: kb_entries\n    description: ok\n"
+            "    layout: flat\n    table: kb_entries\n    columns: {id: id}\n",
+            "columns must define",
+        ),
+        (
+            "collections:\n  - name: kb_entries\n    description: ok\n"
+            "    layout: flat\n    table: kb_entries\n"
+            "    columns: {id: id, text: content, vector: e, source: s, extra: x}\n",
+            "unknown logical column",
+        ),
+        (
+            "collections:\n  - name: kb_entries\n    description: ok\n"
+            "    layout: flat\n    table: kb_entries; DROP TABLE x\n"
+            "    columns: {id: id, text: content, vector: e, source: s}\n",
+            "Unsafe",
+        ),
+        (
+            "collections:\n  - name: kb_entries\n    description: ok\n"
+            "    layout: flat\n    table: kb_entries\n"
+            "    columns: {id: id, text: content; DROP TABLE x, vector: e, source: s}\n",
+            "Unsafe",
+        ),
+        (
+            "collections:\n  - name: kb_entries\n    description: ok\n"
+            "    layout: arbitrary\n    table: kb_entries\n"
+            "    columns: {id: id, text: content, vector: e, source: s}\n",
+            "unsupported layout",
+        ),
+        (
+            "collections:\n  - name: kb_entries\n    description: ok\n"
+            "    layout: flat\n    table: kb_entries\n"
+            "    columns: {id: id, text: content, vector: e, source: s}\n"
+            "    search_sql: SELECT 1\n",
+            "no longer used",
+        ),
+        (
+            "collections:\n  - name: kb_entries\n    description: a\n"
+            "    layout: flat\n    table: kb_entries\n"
+            "    columns: {id: id, text: content, vector: e, source: s}\n"
+            "  - name: kb_entries\n    description: b\n"
+            "    layout: flat\n    table: kb_entries\n"
+            "    columns: {id: id, text: content, vector: e, source: s}\n",
             "duplicate",
         ),
         (
-            "collections:\n"
-            "  - name: 'kb_entries; DROP TABLE x'\n    description: a\n"
-            "    search_sql: SELECT 1\n    insert_sql: SELECT 1\n",
-            "Unsafe",
+            "collections:\n  - name: kb_entries\n    description: ok\n"
+            "    layout: flat\n    table: kb_entries\n"
+            "    columns: {id: id, text: content, vector: e, source: s}\n"
+            "    optional_columns: {topic: evil_field}\n",
+            "optional_columns",
+        ),
+        (
+            "collections:\n  - name: kb_entries\n    description: ok\n"
+            "    layout: flat\n    table: kb_entries\n"
+            "    columns: {id: id, text: content, vector: e, source: s}\n"
+            "    fixed_values: {status: [live]}\n",
+            "scalar",
         ),
     ],
 )
@@ -131,8 +202,9 @@ def test_load_settings_reads_config_dir(monkeypatch, tmp_path):
         "collections:\n"
         "  - name: custom_docs\n"
         "    description: custom\n"
-        "    search_sql: SELECT 1\n"
-        "    insert_sql: SELECT 1\n",
+        "    layout: flat\n"
+        "    table: custom_docs\n"
+        "    columns: {id: id, text: content, vector: embedding, source: source}\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("KB_CONFIG_DIR", str(tmp_path))
